@@ -10,9 +10,9 @@ const EMPRESAS_DATA: Record<string, { nombre: string; cuit: string; domicilio: s
 }
 
 const ESTADO_LABEL: Record<string, string> = {
-  pendiente: 'Pendiente',
+  pendiente: 'Falta llegar',
   enviado:   'Enviado',
-  recibido:  'Recibido',
+  recibido:  'En stock',
   cancelado: 'Cancelado',
 }
 
@@ -72,7 +72,7 @@ export async function GET(req: NextRequest) {
 
   const estadoStyle = ESTADO_COLOR[compra.estado] ?? ESTADO_COLOR['pendiente']
   const esDeuda = (compra.numero as string).startsWith('DEU-')
-  const tipoLabel = esDeuda ? 'Deuda / Factura a pagar' : 'Orden de Compra'
+  const tipoLabel = esDeuda ? 'Factura / Deuda a pagar' : 'Orden de Compra (vieja)'
 
   const totalBot = items.reduce((s, it) => s + (it.cantidad ?? 0), 0)
   const resumenUnidades = totalBot === 0 ? '' : `${totalBot} unidad${totalBot !== 1 ? 'es' : ''}`

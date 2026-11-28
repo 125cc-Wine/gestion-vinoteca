@@ -119,8 +119,10 @@ function calcularImpuestos(items: ItemCompra[], o: { iva: boolean; preciosConIva
 }
 
 const ITEM_EMPTY: ItemCompra = { producto_id: '', nombre: '', cantidad: 1, precio_unitario: 0, subtotal: 0 }
-const ESTADO_LABEL: Record<string, string> = { pendiente: 'Pendiente', enviado: 'Enviado', recibido: 'Recibido', cancelado: 'Cancelado' }
-const NEXT_ESTADO: Record<string, string> = { pendiente: 'enviado', enviado: 'recibido' }
+// 'pendiente' = factura cargada pero la mercadería todavía no llegó (no se
+// sumó al stock). 'recibido' = la mercadería ya está en el stock. 'enviado'
+// solo existe en órdenes de compra viejas (la OC se sacó el 28/11).
+const ESTADO_LABEL: Record<string, string> = { pendiente: 'Falta llegar', enviado: 'Enviado', recibido: 'En stock', cancelado: 'Cancelado' }
 
 const ESTADO_STYLE: Record<string, React.CSSProperties> = {
   pendiente: { background: T.amberBg, color: T.amber, border: `1px solid rgba(160,112,16,0.25)` },
@@ -195,8 +197,6 @@ export default function ComprasPage() {
   const [productos, setProductos] = useState<Producto[]>([])
   const [loading, setLoading] = useState(true)
   const [filtroEstado, setFiltroEstado] = useState('')
-  const [modal, setModal] = useState(false)
-  const [confirmClose, setConfirmClose] = useState(false)
   const [saving, setSaving] = useState(false)
   const [toast, setToast] = useState('')
   const [detalle, setDetalle] = useState<Compra | null>(null)
@@ -237,7 +237,6 @@ export default function ComprasPage() {
   const [proveedorNombre, setProveedorNombre] = useState('')
   const [items, setItems] = useState<ItemCompra[]>([{ ...ITEM_EMPTY }])
   const [notas, setNotas] = useState('')
-  const [fechaEsperada, setFechaEsperada] = useState('')
   const [prodSugs, setProdSugs] = useState<number | null>(null)
   const [provSugsOpen, setProvSugsOpen] = useState(false)
   const provRef = useRef<HTMLInputElement>(null)
@@ -248,20 +247,6 @@ export default function ComprasPage() {
     const e = localStorage.getItem('empresa') || 'aroma'
     setEmpresa(e); cargar(e)
   }, [])
-
-  const dirtyCompra = proveedorNombre !== '' || items.some(i => i.nombre !== '')
-
-  function tryCloseCompra() {
-    if (dirtyCompra) { setConfirmClose(true) } else { setModal(false) }
-  }
-
-  useEffect(() => {
-    const handler = (e: BeforeUnloadEvent) => {
-      if (modal && dirtyCompra) { e.preventDefault(); e.returnValue = '' }
-    }
-    window.addEventListener('beforeunload', handler)
-    return () => window.removeEventListener('beforeunload', handler)
-  }, [modal, dirtyCompra])
 
   async function cargar(emp: string) {
     setLoading(true)
@@ -310,11 +295,6 @@ export default function ComprasPage() {
     if (p.factura_iva) setIncluyeIva(true)
   }
 
-  function abrirNuevo() {
-    setProveedorId(''); setProveedorNombre(''); setItems([{ ...ITEM_EMPTY }])
-    setNotas(''); setFechaEsperada(''); setModal(true)
-  }
-
   function abrirDeuda() {
     setProveedorId(''); setProveedorNombre(''); setItems([{ ...ITEM_EMPTY }])
     setNotas(''); setFTotal(0)
@@ -335,10 +315,24 @@ export default function ComprasPage() {
     setDeudaModal(true)
   }
 
+  // Al registrar una factura nueva con productos del catálogo se pregunta si
+  // la mercadería llegó (reemplaza al viejo paso "Recibido" de la orden de
+  // compra, que se sacó el 28/11). null = ventana cerrada.
+  const [stockPopup, setStockPopup] = useState<ItemCompra[] | null>(null)
+
   async function guardarDeuda() {
     if (!proveedorNombre.trim()) { showToast('Ingresá el proveedor'); return }
     const validItems = items.filter(i => i.nombre)
     if (!validItems.length) { showToast('Agregá al menos un ítem'); return }
+    const conStock = validItems.filter(i => i.producto_id && i.cantidad > 0)
+    if (!editandoId && conStock.length) { setStockPopup(conStock); return }
+    await guardarCompra('sumar')
+  }
+
+  async function guardarCompra(stock: 'sumar' | 'ya_cargado' | 'pendiente') {
+    if (saving) return
+    setStockPopup(null)
+    const validItems = items.filter(i => i.nombre)
     const { iva: montoIva, perc: montoPercIva, total: totalConImpuestos } =
       calcularImpuestos(validItems, { iva: incluyeIva, preciosConIva, percIva: incluyePercIva, pctIIBB })
     const totalFinal = fTotal > 0 ? fTotal : totalConImpuestos
@@ -371,20 +365,25 @@ export default function ComprasPage() {
       res = await fetch('/api/compras', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payload, total_manual: totalFinal, deuda_directa: true }),
+        body: JSON.stringify({ ...payload, total_manual: totalFinal, stock }),
       })
     }
     const data = await res.json(); setSaving(false)
     if (data.error) { showToast('Error: ' + data.error); return }
     setDeudaModal(false); setEditandoId(null); cargar(empresa)
-    showToast(editandoId ? 'Compra actualizada' : deudaModo === 'factura' ? 'Factura registrada' : 'Deuda registrada')
+    const base = editandoId ? 'Compra actualizada' : deudaModo === 'factura' ? 'Factura registrada' : 'Deuda registrada'
+    showToast(editandoId ? base
+      : stock === 'sumar' ? `${base} — stock sumado`
+      : stock === 'pendiente' ? `${base} — la mercadería queda como "falta llegar"`
+      : base)
   }
 
   async function eliminarCompra(c: Compra) {
-    const esDeuda = c.numero.startsWith('DEU-')
-    const msg = esDeuda
-      ? '¿Eliminar esta deuda permanentemente?'
-      : `¿Eliminar "${c.numero}" permanentemente?\n\nAtención: el stock que se sumó al recibirla NO se va a restar automáticamente.`
+    // Al borrar una compra que está "En stock" el servidor resta del stock lo
+    // que se había sumado (ver revertirStockItems en /api/compras).
+    const msg = c.estado === 'recibido' && (c.items || []).some(i => i.producto_id)
+      ? `¿Eliminar "${c.numero}" permanentemente?\n\nSe va a RESTAR del stock la mercadería de esta compra.`
+      : `¿Eliminar "${c.numero}" permanentemente?`
     if (!confirm(msg)) return
     await fetch(`/api/compras?id=${c.id}&hard=true`, { method: 'DELETE' })
     setDetalle(null); cargar(empresa); showToast('Eliminado')
@@ -439,41 +438,24 @@ export default function ComprasPage() {
   const total = items.reduce((a, i) => a + (i.subtotal || 0), 0)
   const imp = calcularImpuestos(items, { iva: incluyeIva, preciosConIva, percIva: incluyePercIva, pctIIBB })
 
-  async function guardar() {
-    if (!proveedorNombre.trim()) { showToast('Ingresá el proveedor'); return }
-    if (items.every(i => !i.nombre)) { showToast('Agregá al menos un ítem'); return }
-    setSaving(true)
-    const validItems = items.filter(i => i.nombre)
-    const res = await fetch('/api/compras', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ empresa, proveedor_id: proveedorId || null, proveedor_nombre: proveedorNombre, items: validItems, notas, fecha_esperada: fechaEsperada || null, total }),
-    })
-    const data = await res.json(); setSaving(false)
-    if (data.error) { showToast('Error: ' + data.error); return }
-    setModal(false)
-    cargar(empresa)
-    // Abrir directamente el modal de WhatsApp con la OC recién creada
-    setWaModal(generarMensajeWA(data))
-    setDetalle(data)
-  }
-
   // Compras con un cambio de estado en curso: evita que un doble clic mande
   // dos veces "recibido" (el servidor igual lo rechaza, ver /api/compras).
   const avanzando = useRef(new Set<string>())
 
-  async function avanzarEstado(c: Compra) {
-    const nuevoEstado = NEXT_ESTADO[c.estado]
-    if (!nuevoEstado) return
+  // La mercadería de una factura cargada como "falta llegar" llegó: se suma
+  // al stock (una sola vez, el servidor rechaza una segunda).
+  async function sumarAlStock(c: Compra) {
+    if (c.estado === 'recibido' || c.estado === 'cancelado') return
     if (avanzando.current.has(c.id)) return
-    if (nuevoEstado === 'recibido' && !confirm('¿Marcar como RECIBIDO e incrementar stock?')) return
+    const unidades = (c.items || []).filter(i => i.producto_id).reduce((a, i) => a + (i.cantidad || 0), 0)
+    if (!confirm(`¿Llegó la mercadería de ${c.numero} (${c.proveedor_nombre})?\n\nSe suman ${unidades} unidades al stock.`)) return
     avanzando.current.add(c.id)
     let data: { error?: string }
     try {
       const res = await fetch('/api/compras', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: c.id, estado: nuevoEstado, items: c.items }),
+        body: JSON.stringify({ id: c.id, estado: 'recibido', items: c.items }),
       })
       data = await res.json()
     } finally {
@@ -481,13 +463,7 @@ export default function ComprasPage() {
     }
     if (data.error) { showToast('Error: ' + data.error); cargar(empresa); return }
     cargar(empresa)
-    showToast(nuevoEstado === 'recibido' ? 'Stock actualizado' : 'Estado actualizado')
-  }
-
-  async function cancelar(c: Compra) {
-    if (!confirm('¿Cancelar esta orden?')) return
-    await fetch(`/api/compras?id=${c.id}`, { method: 'DELETE' })
-    cargar(empresa); showToast('Cancelada')
+    showToast('Stock sumado')
   }
 
   // --- Factura ---
@@ -627,49 +603,11 @@ export default function ComprasPage() {
     showToast(cubreTotal ? 'Pago registrado' : `Pago parcial registrado — falta $${(pagoModal.total - montoPagadoTotal).toLocaleString('es-AR')}`)
   }
 
-  // --- WhatsApp ---
-  const [waModal, setWaModal] = useState<string>('')  // mensaje preview
-
-  function generarMensajeWA(c: Compra): string {
-    const empresaNombre = empresa === 'aroma' ? 'Aroma de Vid' : 'La Vid Consultora'
-    const fecha = new Date().toLocaleDateString('es-AR')
-    const lineas = [
-      `🍷 *ORDEN DE COMPRA — ${empresaNombre}*`,
-      `N° ${c.numero} | ${fecha}`,
-      ``,
-      `*Proveedor:* ${c.proveedor_nombre}`,
-      ``,
-      `*Productos solicitados:*`,
-      ...(c.items || []).map(i => {
-        const pu = precioPorUnidad(i)
-        return `• ${i.nombre} x ${i.cantidad} u.${pu ? ` — $${pu.toLocaleString('es-AR')} c/u` : ''}`
-      }),
-      ``,
-      `*Total: $${c.total.toLocaleString('es-AR')}*`,
-    ]
-    if (c.fecha_esperada) {
-      lineas.push(`📅 Entrega esperada: ${new Date(c.fecha_esperada + 'T12:00:00').toLocaleDateString('es-AR')}`)
-    }
-    if (c.notas) {
-      lineas.push(`📝 ${c.notas}`)
-    }
-    lineas.push(``, `Saludos,`, empresaNombre)
-    return lineas.join('\n')
-  }
-
-  function abrirWhatsApp(c: Compra) {
-    const mensaje = generarMensajeWA(c)
-    const prov = proveedores.find(p => p.id === c.proveedor_id)
-    const tel = (prov as unknown as { telefono?: string })?.telefono?.replace(/\D/g, '')
-    const base = tel ? `https://wa.me/${tel.startsWith('54') ? tel : '54' + tel}` : 'https://wa.me'
-    window.open(`${base}?text=${encodeURIComponent(mensaje)}`, '_blank')
-  }
-
   // --- Filtrado ---
   const filtradas = (() => {
     if (filtroEstado === 'a_pagar') {
       return compras
-        .filter(c => c.estado === 'recibido' && c.estado_pago === 'pendiente')
+        .filter(c => c.estado !== 'cancelado' && c.estado_pago === 'pendiente')
         .sort((a, b) => {
           const fa = a.fecha_vencimiento || '9999-12-31'
           const fb = b.fecha_vencimiento || '9999-12-31'
@@ -687,18 +625,16 @@ export default function ComprasPage() {
     }
     return compras.filter(c => {
       if (c.estado === 'cancelado') return false
-      if (c.numero.startsWith('DEU-') && filtroEstado === '') return true
       if (filtroEstado && c.estado !== filtroEstado) return false
       return true
     })
   })()
 
   // --- KPIs ---
-  const facturasPagar = compras.filter(c => c.estado === 'recibido' && c.estado_pago !== 'pagado' && c.estado_pago !== 'sin_factura')
+  const facturasPagar = compras.filter(c => c.estado !== 'cancelado' && c.estado_pago !== 'pagado' && c.estado_pago !== 'sin_factura')
   const deudasPendientes = compras.filter(c => c.numero.startsWith('DEU-') && c.estado_pago === 'pendiente')
   const kpis = {
-    pendientes: compras.filter(c => c.estado === 'pendiente' && !c.numero.startsWith('DEU-')).length,
-    enviadas: compras.filter(c => c.estado === 'enviado').length,
+    faltaLlegar: compras.filter(c => c.estado === 'pendiente').length,
     facturasPagar: facturasPagar.length,
     totalAPagar: facturasPagar.reduce((a, c) => a + c.total, 0),
     deudas: deudasPendientes.length,
@@ -721,28 +657,24 @@ export default function ComprasPage() {
       {/* Page header */}
       <div style={{ background: T.surface, borderBottom: `1px solid ${T.border}`, padding: '20px 28px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div>
-          <h1 style={{ fontSize: 20, fontWeight: 700, color: T.text, margin: 0 }}>Órdenes de compra</h1>
+          <h1 style={{ fontSize: 20, fontWeight: 700, color: T.text, margin: 0 }}>Compras</h1>
           <p style={{ fontSize: 12, color: T.muted, margin: '3px 0 0' }}>Compartido — Aroma de Vid y La Vid Consultora</p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button onClick={abrirDeuda} style={{ background: T.surface, border: `1px solid ${T.border}`, color: T.muted, borderRadius: 8, padding: '8px 16px', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' }}>
             + Cargar deuda
           </button>
-          <button onClick={abrirFacturaNueva} style={{ background: T.surface, border: `1px solid ${T.border}`, color: T.text, borderRadius: 8, padding: '8px 16px', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' }}>
-            + Nueva factura
-          </button>
-          <button className="btn-wine" onClick={abrirNuevo} style={{ background: T.wine, color: '#FFFFFF', border: 'none', borderRadius: 8, padding: '8px 18px', fontSize: 13, fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, transition: 'background 0.12s', fontFamily: 'inherit' }}>
-            <span style={{ fontSize: 16, lineHeight: 1 }}>+</span> Nueva orden
+          <button className="btn-wine" onClick={abrirFacturaNueva} style={{ background: T.wine, color: '#FFFFFF', border: 'none', borderRadius: 8, padding: '8px 18px', fontSize: 13, fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, transition: 'background 0.12s', fontFamily: 'inherit' }}>
+            <span style={{ fontSize: 16, lineHeight: 1 }}>+</span> Nueva factura
           </button>
         </div>
       </div>
 
       <div style={{ padding: '24px 28px' }}>
-        {/* KPIs — 4 tarjetas */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6,1fr)', gap: 14, marginBottom: 24 }}>
+        {/* KPIs */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(170px,1fr))', gap: 14, marginBottom: 24 }}>
           {[
-            { label: 'Pendientes de envío', value: kpis.pendientes, color: T.amber },
-            { label: 'Enviadas',            value: kpis.enviadas,   color: T.blue  },
+            { label: 'Mercadería por llegar', value: kpis.faltaLlegar, color: T.amber },
             { label: 'Facturas a pagar',    value: kpis.facturasPagar, color: T.red },
             { label: 'Total a pagar',       value: `$${kpis.totalAPagar.toLocaleString('es-AR')}`, color: T.text },
             { label: 'Deudas pendientes',   value: kpis.deudas,     color: T.wine },
@@ -792,10 +724,10 @@ export default function ComprasPage() {
 
         {/* Filtro estado */}
         <div style={{ display: 'flex', gap: 6, marginBottom: 16, flexWrap: 'wrap' }}>
-          {(['', 'pendiente', 'enviado', 'recibido', 'a_pagar', 'deudas'] as const).map(e => (
+          {(['', 'pendiente', 'a_pagar', 'deudas'] as const).map(e => (
             <button key={e} onClick={() => setFiltroEstado(e)}
               style={{ background: filtroEstado === e ? T.wine : T.surface, color: filtroEstado === e ? '#fff' : T.muted, border: `1px solid ${filtroEstado === e ? T.wine : T.border}`, borderRadius: 7, padding: '5px 14px', fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', transition: 'all 0.12s' }}>
-              {e === '' ? 'Todas' : e === 'a_pagar' ? 'A pagar' : e === 'deudas' ? 'Deudas directas' : ESTADO_LABEL[e]}
+              {e === '' ? 'Todas' : e === 'a_pagar' ? 'A pagar' : e === 'deudas' ? 'Deudas directas' : 'Falta llegar'}
             </button>
           ))}
         </div>
@@ -809,7 +741,7 @@ export default function ComprasPage() {
                   ? ['N°', 'Proveedor', 'Nro. Factura', 'Total', 'Vencimiento', 'Estado pago', ''].map(h => (
                       <th key={h} style={{ padding: '10px 14px', textAlign: 'left', fontSize: 11, fontWeight: 700, color: T.dim, textTransform: 'uppercase', letterSpacing: '0.07em', borderBottom: `1px solid ${T.border}`, whiteSpace: 'nowrap' }}>{h}</th>
                     ))
-                  : ['N°', 'Proveedor', 'Items', 'Total', 'Estado', 'Fecha esp.', ''].map(h => (
+                  : ['N°', 'Proveedor', 'Items', 'Total', 'Estado', 'Fecha', ''].map(h => (
                       <th key={h} style={{ padding: '10px 14px', textAlign: 'left', fontSize: 11, fontWeight: 700, color: T.dim, textTransform: 'uppercase', letterSpacing: '0.07em', borderBottom: `1px solid ${T.border}`, whiteSpace: 'nowrap' }}>{h}</th>
                     ))
                 }
@@ -819,7 +751,7 @@ export default function ComprasPage() {
               {loading && compras.length === 0 ? (
                 <tr><td colSpan={7} style={{ padding: 48, textAlign: 'center', color: T.muted, fontSize: 13 }}>Cargando...</td></tr>
               ) : filtradas.length === 0 ? (
-                <tr><td colSpan={7} style={{ padding: 48, textAlign: 'center', color: T.muted, fontSize: 13 }}>Sin órdenes</td></tr>
+                <tr><td colSpan={7} style={{ padding: 48, textAlign: 'center', color: T.muted, fontSize: 13 }}>Sin compras</td></tr>
               ) : filtradas.map(c => esVistaPagar ? (
                 <tr key={c.id} className="tr" style={{ borderBottom: `1px solid ${T.border}`, cursor: 'pointer', transition: 'background 0.1s' }} onClick={() => setDetalle(c)}>
                   <td style={{ padding: '10px 14px', fontFamily: 'monospace', fontSize: 12, color: T.muted }}>
@@ -861,7 +793,7 @@ export default function ComprasPage() {
                     </span>
                     {/* "Recibido" no dice nada de si ya se pagó — antes había
                         que entrar al detalle o cambiar de filtro para verlo. */}
-                    {c.estado === 'recibido' && (
+                    {c.estado !== 'cancelado' && (
                       <div style={{ marginTop: 4 }}>
                         <span style={{ ...(ESTADO_PAGO_STYLE[c.estado_pago || 'sin_factura'] || {}), padding: '2px 8px', borderRadius: 99, fontSize: 10, fontWeight: 700, display: 'inline-block' }}>
                           {ESTADO_PAGO_LABEL[c.estado_pago || 'sin_factura']}
@@ -876,19 +808,14 @@ export default function ComprasPage() {
                     )}
                   </td>
                   <td style={{ padding: '10px 14px', fontSize: 12, color: T.muted }}>
-                    {c.fecha_esperada ? new Date(c.fecha_esperada + 'T12:00:00').toLocaleDateString('es-AR') : '—'}
+                    {new Date((c.fecha_factura ? c.fecha_factura + 'T12:00:00' : c.created_at)).toLocaleDateString('es-AR')}
                   </td>
                   <td style={{ padding: '10px 14px' }} onClick={e => e.stopPropagation()}>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      {NEXT_ESTADO[c.estado] && (
-                        <button className="btn-row" style={{ background: 'transparent', border: `1px solid ${T.border}`, borderRadius: 6, padding: '4px 9px', cursor: 'pointer', fontSize: 11, color: T.dim, transition: 'all 0.12s', fontFamily: 'inherit' }} onClick={() => avanzarEstado(c)}>
-                          → {ESTADO_LABEL[NEXT_ESTADO[c.estado]]}
-                        </button>
-                      )}
-                      {c.estado !== 'recibido' && (
-                        <button className="btn-row" style={{ background: 'transparent', border: `1px solid ${T.border}`, borderRadius: 6, padding: '4px 9px', cursor: 'pointer', fontSize: 11, color: T.red, transition: 'all 0.12s', fontFamily: 'inherit' }} onClick={() => cancelar(c)}>Cancelar</button>
-                      )}
-                    </div>
+                    {c.estado === 'pendiente' && (
+                      <button className="btn-row" style={{ background: 'transparent', border: `1px solid ${T.border}`, borderRadius: 6, padding: '4px 9px', cursor: 'pointer', fontSize: 11, color: T.green, fontWeight: 600, transition: 'all 0.12s', fontFamily: 'inherit', whiteSpace: 'nowrap' }} onClick={() => sumarAlStock(c)}>
+                        Llegó: sumar al stock
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -896,142 +823,6 @@ export default function ComprasPage() {
           </table>
         </div>
       </div>
-
-      {/* Modal nueva OC */}
-      {modal && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(26,18,16,0.45)', backdropFilter: 'blur(4px)', zIndex: 100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}
-          onMouseDown={onOverlayMouseDown} onClick={e => onOverlayClick(e, () => { tryCloseCompra() })}>
-          <div style={{ background: T.surface, borderRadius: 14, border: `1px solid ${T.border2}`, width: '100%', maxWidth: 680, maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 60px rgba(26,18,16,0.18)' }}>
-            <div style={{ padding: '20px 24px', borderBottom: `1px solid ${T.border}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center', position: 'sticky', top: 0, background: T.surface, zIndex: 1, borderRadius: '14px 14px 0 0' }}>
-              <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700, color: T.text }}>Nueva orden de compra</h2>
-              <button onClick={tryCloseCompra} style={{ background: 'none', border: 'none', cursor: 'pointer', color: T.dim, fontSize: 20, lineHeight: 1, fontFamily: 'inherit' }}>×</button>
-            </div>
-
-            <div style={{ padding: '20px 24px', display: 'flex', flexDirection: 'column', gap: 16 }}>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div style={{ gridColumn: '1/-1', position: 'relative' }}>
-                  <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: T.muted, textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 5 }}>Proveedor</label>
-                  <input ref={provRef} style={{ ...INP, width: '100%' }}
-                    placeholder="Buscar proveedor..." value={proveedorNombre}
-                    onFocus={e => { setProvSugsOpen(true); setProvPos(computeDropPos(e.currentTarget, 180)) }}
-                    onBlur={() => setTimeout(() => setProvSugsOpen(false), 200)}
-                    onChange={e => { setProveedorNombre(e.target.value); setProveedorId(''); setProvSugsOpen(true); setProvPos(computeDropPos(e.currentTarget, 180)) }} />
-                  {provSugsOpen && typeof document !== 'undefined' && createPortal(
-                    <div style={{ position: 'fixed', top: provPos.top, left: provPos.left, width: provPos.width, background: T.surface, border: `1px solid ${T.border2}`, borderRadius: 8, zIndex: 9999, maxHeight: provPos.maxH, overflowY: 'auto', boxShadow: '0 8px 24px rgba(26,18,16,0.14)' }}>
-                      {proveedores.filter(p => !proveedorNombre || normalize(p.nombre).includes(normalize(proveedorNombre)) || normalize(p.razon_social || '').includes(normalize(proveedorNombre))).slice(0, 8).map(p => (
-                        <div key={p.id} className="drop-item" style={{ padding: '8px 12px', cursor: 'pointer', fontSize: 12, borderBottom: `1px solid ${T.border}`, transition: 'background 0.1s' }}
-                          onMouseDown={() => seleccionarProveedor(p)}>
-                          <span style={{ fontWeight: 500, color: T.text }}>{p.nombre}</span>
-                          {p.razon_social && p.razon_social !== p.nombre && <span style={{ color: T.muted }}> — {p.razon_social}</span>}
-                        </div>
-                      ))}
-                      {proveedores.filter(p => !proveedorNombre || normalize(p.nombre).includes(normalize(proveedorNombre)) || normalize(p.razon_social || '').includes(normalize(proveedorNombre))).length === 0 && (
-                        <div style={{ padding: '8px 12px', fontSize: 12, color: T.dim }}>Sin resultados — se usará el nombre ingresado</div>
-                      )}
-                    </div>, document.body
-                  )}
-                </div>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: T.muted, textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 5 }}>Fecha esperada de entrega</label>
-                  <input type="date" style={{ ...INP, width: '100%' }} value={fechaEsperada} onChange={e => setFechaEsperada(e.target.value)} />
-                </div>
-                <div>
-                  <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: T.muted, textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 5 }}>Notas</label>
-                  <input style={{ ...INP, width: '100%' }} placeholder="Observaciones..." value={notas} onChange={e => setNotas(e.target.value)} />
-                </div>
-              </div>
-
-              {/* Ítems */}
-              <div>
-                <div style={{ fontSize: 11, fontWeight: 700, color: T.dim, textTransform: 'uppercase', letterSpacing: '0.07em', marginBottom: 8 }}>Productos a pedir</div>
-                <div style={{ border: `1px solid ${T.border}`, borderRadius: 10, overflow: 'visible' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                    <thead>
-                      <tr style={{ background: T.bg, borderBottom: `1px solid ${T.border}` }}>
-                        {['Producto', 'Unidades', 'Precio unitario', 'Subtotal', ''].map(h => (
-                          <th key={h} style={{ padding: '8px 10px', textAlign: 'left', fontSize: 11, fontWeight: 700, color: T.dim, textTransform: 'uppercase', letterSpacing: '0.06em' }}>{h}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {items.map((item, idx) => (
-                        <tr key={idx} style={{ borderBottom: `1px solid ${T.border}` }}>
-                          <td style={{ padding: '6px 8px', position: 'relative' }}>
-                            <input style={{ ...INP, minWidth: 200 }} placeholder="Buscar producto..."
-                              value={item.nombre}
-                              onChange={e => { updateItem(idx, 'nombre', e.target.value); updateItem(idx, 'producto_id', ''); setProdSugs(idx); setProdPos(computeDropPos(e.currentTarget, 200)) }}
-                              onFocus={e => { setProdSugs(idx); setProdPos(computeDropPos(e.currentTarget, 200)) }} onBlur={() => setTimeout(() => setProdSugs(null), 200)} />
-                            {prodSugs === idx && typeof document !== 'undefined' && createPortal(
-                              <div style={{ position: 'fixed', top: prodPos.top, left: prodPos.left, width: prodPos.width, background: T.surface, border: `1px solid ${T.border2}`, borderRadius: 8, zIndex: 9999, maxHeight: prodPos.maxH, overflowY: 'auto', boxShadow: '0 8px 24px rgba(26,18,16,0.14)' }}>
-                                {(() => {
-                                  const porBodega = proveedorNombre
-                                    ? productos.filter(p => normalize(p.bodega || '').includes(normalize(proveedorNombre)) || normalize(proveedorNombre).includes(normalize(p.bodega || '')))
-                                    : productos
-                                  const filtrados = porBodega.filter(p => !item.nombre || normalize(p.nombre).includes(normalize(item.nombre)))
-                                  const resultado = filtrados.length > 0 ? filtrados : productos.filter(p => !item.nombre || normalize(p.nombre).includes(normalize(item.nombre)))
-                                  return resultado.slice(0, 12).map(p => (
-                                    <div key={p.id} className="drop-item" style={{ padding: '8px 12px', cursor: 'pointer', fontSize: 12, borderBottom: `1px solid ${T.border}`, transition: 'background 0.1s' }} onMouseDown={() => selProducto(idx, p)}>
-                                      <span style={{ fontWeight: 500, color: T.text }}>{p.nombre}</span>
-                                      {p.bodega && <span style={{ color: T.muted }}> — {p.bodega}</span>}
-                                    </div>
-                                  ))
-                                })()}
-                              </div>, document.body
-                            )}
-                          </td>
-                          <td style={{ padding: '6px 8px' }}>
-                            <input type="number" style={{ ...INP, width: 75 }} min={1} placeholder="1" value={item.cantidad || ''}
-                              onChange={e => updateItem(idx, 'cantidad', e.target.value === '' ? 0 : (+e.target.value || 0))} />
-                          </td>
-                          <td style={{ padding: '6px 8px' }}>
-                            <input type="number" step="any" style={{ ...INP, width: 105 }} min={0}
-                              value={item.precio_unitario || ''}
-                              onChange={e => updateItem(idx, 'precio_unitario', parseFloat(e.target.value) || 0)} />
-                          </td>
-                          <td style={{ padding: '6px 8px', fontSize: 13, fontWeight: 600, color: T.muted }}>${item.subtotal.toLocaleString('es-AR')}</td>
-                          <td style={{ padding: '6px 8px', textAlign: 'center' }}>
-                            {items.length > 1 && (
-                              <button style={{ background: 'transparent', border: 'none', color: T.dim, fontSize: 16, cursor: 'pointer', fontFamily: 'inherit' }} onClick={() => setItems(items.filter((_, i) => i !== idx))}>×</button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-
-            <div style={{ padding: '16px 24px', borderTop: `1px solid ${T.border}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <button className="btn-row" onClick={() => setItems([...items, { ...ITEM_EMPTY }])}
-                style={{ background: 'transparent', border: `1px solid ${T.border}`, borderRadius: 8, padding: '8px 14px', fontSize: 12, color: T.wine, cursor: 'pointer', fontFamily: 'inherit', fontWeight: 600, transition: 'all 0.12s' }}>
-                + agregar línea
-              </button>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <span style={{ fontSize: 14, fontWeight: 700, color: T.text }}>Total: <span style={{ color: T.green }}>${total.toLocaleString('es-AR')}</span></span>
-                <button onClick={tryCloseCompra} style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 8, padding: '8px 16px', fontSize: 13, color: T.muted, cursor: 'pointer', fontFamily: 'inherit' }}>Cancelar</button>
-                <button className="btn-wine" onClick={guardar} disabled={saving} style={{ background: T.wine, color: '#FFFFFF', border: 'none', borderRadius: 8, padding: '8px 20px', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', transition: 'background 0.12s', opacity: saving ? 0.6 : 1 }}>
-                  {saving ? 'Guardando...' : 'Crear orden'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Confirm close */}
-      {confirmClose && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(26,18,16,0.6)', zIndex: 200, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <div style={{ background: T.surface, borderRadius: 12, padding: 28, maxWidth: 360, width: '90%', boxShadow: '0 20px 60px rgba(26,18,16,0.22)', border: `1px solid ${T.border2}` }}>
-            <p style={{ margin: '0 0 8px', fontWeight: 700, fontSize: 15, color: T.text }}>¿Salir sin guardar?</p>
-            <p style={{ margin: '0 0 20px', fontSize: 13, color: T.muted }}>Tenés datos sin guardar en la orden de compra. Si salís ahora se van a perder.</p>
-            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
-              <button onClick={() => setConfirmClose(false)} style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 8, padding: '8px 16px', fontSize: 13, color: T.muted, cursor: 'pointer', fontFamily: 'inherit' }}>Volver</button>
-              <button onClick={() => { setConfirmClose(false); setModal(false) }} style={{ background: T.red, color: '#fff', border: 'none', borderRadius: 8, padding: '8px 16px', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' }}>Salir igual</button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Modal detalle */}
       {detalle && (
@@ -1073,8 +864,22 @@ export default function ComprasPage() {
               <div style={{ fontSize: 15, fontWeight: 700, color: T.text }}>Total: <span style={{ color: T.green }}>${detalle.total.toLocaleString('es-AR')}</span></div>
             </div>
 
-            {/* Sección factura/pago — solo cuando recibido */}
-            {detalle.estado === 'recibido' && (
+            {detalle.estado === 'pendiente' && (
+              <div style={{ padding: '0 24px 12px' }}>
+                <div style={{ background: T.amberBg, border: `1px solid ${T.amberBd}`, borderRadius: 10, padding: '14px 18px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: T.amber, marginBottom: 2 }}>La mercadería todavía no llegó</div>
+                    <div style={{ fontSize: 12, color: T.muted }}>No se sumó al stock. Cuando llegue, sumala desde acá.</div>
+                  </div>
+                  <button className="btn-wine" onClick={() => { sumarAlStock(detalle); setDetalle(null) }} style={{ background: T.wine, color: '#fff', border: 'none', borderRadius: 8, padding: '7px 14px', fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', whiteSpace: 'nowrap', marginLeft: 12 }}>
+                    Llegó: sumar al stock
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Sección factura/pago */}
+            {detalle.estado !== 'cancelado' && (
               <div style={{ padding: '0 24px 16px' }}>
                 {(!detalle.estado_pago || detalle.estado_pago === 'sin_factura') && (
                   <div style={{ background: T.amberBg, border: `1px solid ${T.amberBd}`, borderRadius: 10, padding: '14px 18px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -1145,20 +950,8 @@ export default function ComprasPage() {
                   style={{ background: T.surface, border: `1px solid ${T.border}`, color: T.muted, borderRadius: 8, padding: '8px 14px', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' }}>
                   🖨️ Imprimir
                 </button>
-                {!detalle.numero.startsWith('DEU-') && (
-                  <button onClick={() => setWaModal(generarMensajeWA(detalle))}
-                    style={{ background: '#25D366', color: '#fff', border: 'none', borderRadius: 8, padding: '8px 14px', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"/></svg>
-                    WhatsApp
-                  </button>
-                )}
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
-                {NEXT_ESTADO[detalle.estado] && !detalle.numero.startsWith('DEU-') && (
-                  <button className="btn-wine" style={{ background: T.wine, color: '#FFFFFF', border: 'none', borderRadius: 8, padding: '8px 16px', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', transition: 'background 0.12s' }} onClick={() => { avanzarEstado(detalle); setDetalle(null) }}>
-                    → {ESTADO_LABEL[NEXT_ESTADO[detalle.estado]]}
-                  </button>
-                )}
                 <button style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 8, padding: '8px 16px', fontSize: 13, color: T.muted, cursor: 'pointer', fontFamily: 'inherit' }} onClick={() => setDetalle(null)}>Cerrar</button>
               </div>
             </div>
@@ -1166,47 +959,37 @@ export default function ComprasPage() {
         </div>
       )}
 
-      {/* Modal preview WhatsApp */}
-      {waModal && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(26,18,16,0.5)', backdropFilter: 'blur(4px)', zIndex: 160, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}
-          onMouseDown={onOverlayMouseDown} onClick={e => onOverlayClick(e, () => { setWaModal('') })}>
-          <div style={{ background: T.surface, borderRadius: 14, border: `1px solid ${T.border2}`, width: '100%', maxWidth: 460, boxShadow: '0 20px 60px rgba(26,18,16,0.2)' }}>
-            <div style={{ padding: '18px 24px', borderBottom: `1px solid ${T.border}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="#25D366"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"/></svg>
-                <span style={{ fontSize: 15, fontWeight: 700, color: T.text }}>Mensaje para el proveedor</span>
-              </div>
-              <button onClick={() => setWaModal('')} style={{ background: 'none', border: 'none', cursor: 'pointer', color: T.dim, fontSize: 20, fontFamily: 'inherit' }}>×</button>
+      {/* ¿Llegó la mercadería? — al registrar una factura nueva */}
+      {stockPopup && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(26,18,16,0.5)', backdropFilter: 'blur(4px)', zIndex: 220, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}
+          onMouseDown={onOverlayMouseDown} onClick={e => onOverlayClick(e, () => { setStockPopup(null) })}>
+          <div role="dialog" aria-modal="true" aria-labelledby="stock-popup-titulo" style={{ background: T.surface, borderRadius: 14, border: `1px solid ${T.border2}`, width: '100%', maxWidth: 460, maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 20px 60px rgba(26,18,16,0.22)' }}>
+            <div style={{ padding: '18px 24px 10px' }}>
+              <h2 id="stock-popup-titulo" style={{ margin: 0, fontSize: 16, fontWeight: 700, color: T.text }}>¿Llegó esta mercadería?</h2>
+              <p style={{ margin: '6px 0 0', fontSize: 13, color: T.muted }}>
+                Si llegó, se suma al stock ({stockPopup.reduce((a, i) => a + (i.cantidad || 0), 0)} unidades).
+              </p>
             </div>
-            <div style={{ padding: '16px 24px' }}>
-              <textarea
-                readOnly
-                value={waModal}
-                style={{ width: '100%', minHeight: 260, background: '#F0FFF4', border: '1px solid #B2DFDB', borderRadius: 10, padding: '14px', fontSize: 13, color: T.text, fontFamily: 'inherit', lineHeight: 1.6, resize: 'vertical', boxSizing: 'border-box', outline: 'none' }}
-              />
-              <div style={{ fontSize: 11, color: T.dim, marginTop: 6 }}>Podés editar el mensaje antes de enviarlo</div>
+            <div style={{ padding: '0 24px', maxHeight: 220, overflowY: 'auto' }}>
+              {stockPopup.map((i, idx) => (
+                <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '7px 0', borderBottom: `1px solid ${T.border}`, fontSize: 13 }}>
+                  <span style={{ color: T.text }}>{i.nombre}</span>
+                  <span style={{ color: T.muted, fontWeight: 600, whiteSpace: 'nowrap' }}>+{i.cantidad}</span>
+                </div>
+              ))}
             </div>
-            <div style={{ padding: '12px 24px 20px', display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
-              <button onClick={() => { navigator.clipboard.writeText(waModal); showToast('Mensaje copiado') }}
-                style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 8, padding: '8px 16px', fontSize: 13, color: T.muted, cursor: 'pointer', fontFamily: 'inherit' }}>
-                Copiar texto
+            <div style={{ padding: '16px 24px 20px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <button className="btn-wine" disabled={saving} onClick={() => guardarCompra('sumar')}
+                style={{ background: T.wine, color: '#fff', border: 'none', borderRadius: 8, padding: '10px 16px', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', opacity: saving ? 0.6 : 1 }}>
+                Sí, llegó: sumar al stock
               </button>
-              <button onClick={async () => {
-                  const det = detalle
-                  if (det) {
-                    abrirWhatsApp(det)
-                    // Marcar como enviado si estaba pendiente
-                    if (det.estado === 'pendiente') {
-                      await fetch('/api/compras', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: det.id, estado: 'enviado' }) })
-                      cargar(empresa)
-                      setDetalle(null)
-                    }
-                  }
-                  setWaModal('')
-                }}
-                style={{ background: '#25D366', color: '#fff', border: 'none', borderRadius: 8, padding: '8px 20px', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit', display: 'flex', alignItems: 'center', gap: 6 }}>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"/></svg>
-                Abrir en WhatsApp
+              <button disabled={saving} onClick={() => guardarCompra('pendiente')}
+                style={{ background: T.surface, border: `1px solid ${T.border2}`, color: T.text, borderRadius: 8, padding: '10px 16px', fontSize: 13, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' }}>
+                Todavía no llegó (sumar después)
+              </button>
+              <button disabled={saving} onClick={() => guardarCompra('ya_cargado')}
+                style={{ background: 'transparent', border: 'none', color: T.muted, padding: '6px 16px', fontSize: 12, cursor: 'pointer', fontFamily: 'inherit', textDecoration: 'underline' }}>
+                Ya estaba en el stock, no sumar
               </button>
             </div>
           </div>

@@ -19,83 +19,75 @@ export async function GET(req: NextRequest) {
 
 async function postHandler(req: NextRequest) {
   const body = await req.json()
-  const { empresa, proveedor_id, proveedor_nombre, items, notas, fecha_esperada,
-    deuda_directa, concepto, nro_factura, fecha_factura, condicion_pago,
+  const { empresa, proveedor_id, proveedor_nombre, items, notas,
+    concepto, nro_factura, fecha_factura, condicion_pago,
     fecha_vencimiento, estado_pago, monto_pagado, total_manual,
-    monto_iva, monto_perc_iva } = body
+    monto_iva, monto_perc_iva, stock } = body
 
   if (!empresa || !proveedor_nombre) {
     return NextResponse.json({ error: 'faltan campos' }, { status: 400 })
   }
 
-  if (deuda_directa) {
-    // Deuda directa: número DEU-, estado recibido, factura ya cargada
-    const { count } = await supabase
-      .from('compras').select('*', { count: 'exact', head: true })
-      .eq('empresa', empresa).like('numero', 'DEU-%')
-    const numero = `DEU-${String((count || 0) + 1).padStart(5, '0')}`
-    const deudaTotal = total_manual > 0 ? total_manual : (items ?? []).reduce((a: number, i: { subtotal: number }) => a + (i.subtotal || 0), 0)
-    const insertBase = {
-      empresa, numero, proveedor_id: proveedor_id || null, proveedor_nombre,
-      items: items ?? [], total: deudaTotal, notas: notas || '',
-      fecha_esperada: null, estado: 'recibido',
-      nro_factura: nro_factura || null, fecha_factura: fecha_factura || null,
-      condicion_pago: condicion_pago || 'contado',
-      fecha_vencimiento: fecha_vencimiento || null,
-      estado_pago: estado_pago || 'pendiente',
-      monto_pagado: monto_pagado || null,
-    }
-    // undefined -> no viene del formulario nuevo (llamador viejo) => NULL
-    // ("no se sabe"), distinto de 0 ("se cargó y no tenía IVA") — ver
-    // sql/2026-09-compras-iva.sql.
-    let { data, error } = await supabase.from('compras').insert([{
-      ...insertBase, monto_iva: monto_iva ?? null, monto_perc_iva: monto_perc_iva ?? null,
-    }]).select().single()
-    // Si todavía no se corrió esa migración, las columnas no existen — reintentar
-    // sin ellas para no romper "Cargar deuda" mientras tanto (el IVA de esta
-    // compra puntual se pierde, pero no la carga entera).
-    if (error?.message?.includes('monto_iva') || error?.message?.includes('monto_perc_iva')) {
-      ;({ data, error } = await supabase.from('compras').insert([insertBase]).select().single())
-    }
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 })
-    // Actualizar stock igual que al recibir una OC
-    for (const item of (items ?? []) as { producto_id?: string; nombre: string; cantidad: number }[]) {
-      if (!item.producto_id) continue
-      const { data: prod } = await supabase.from('productos').select('id, stock, nombre, empresa').eq('id', item.producto_id).single()
-      if (!prod) continue
-      const nuevoStock = (prod.stock || 0) + item.cantidad
-      await supabase.from('productos').update({ stock: nuevoStock }).eq('id', prod.id)
-      await supabase.from('movimientos_stock').insert([{
-        empresa: prod.empresa, producto_id: prod.id,
-        nombre: `${prod.nombre} — Compra ${numero}`, delta: item.cantidad,
-        nuevo_stock: nuevoStock, modo: 'agregar',
-      }])
-      const otra = prod.empresa === 'aroma' ? 'lavid' : 'aroma'
-      const { data: contra } = await supabase.from('productos').select('id').eq('nombre', prod.nombre).eq('empresa', otra).single()
-      if (contra) await supabase.from('productos').update({ stock: nuevoStock }).eq('id', contra.id)
-    }
-    return NextResponse.json(data)
-  }
-
-  if (!items?.length) {
-    return NextResponse.json({ error: 'faltan campos' }, { status: 400 })
-  }
+  // Única forma de cargar una compra: la factura (o una deuda) con sus ítems.
+  // La orden de compra previa se sacó (28/11): no se usaba y el paso
+  // "recibido" separado de la factura terminó sumando stock dos veces.
+  // `stock` dice qué hacer con la mercadería al registrar la factura:
+  //   'sumar'      → llegó: se suma al stock (estado 'recibido')
+  //   'ya_cargado' → ya estaba en el stock: no se suma (estado 'recibido')
+  //   'pendiente'  → todavía no llegó: no se suma y queda para sumarla
+  //                  después con "Llegó: sumar al stock" (estado 'pendiente')
+  // Sin `stock` (llamador viejo) se comporta como antes: suma.
+  const modoStock: 'sumar' | 'ya_cargado' | 'pendiente' =
+    stock === 'ya_cargado' || stock === 'pendiente' ? stock : 'sumar'
 
   const { count } = await supabase
     .from('compras').select('*', { count: 'exact', head: true })
-    .eq('empresa', empresa).not('numero', 'like', 'DEU-%')
-
-  const numero = `OC-${String((count || 0) + 1).padStart(5, '0')}`
-  const total = items.reduce((a: number, i: { subtotal: number }) => a + (i.subtotal || 0), 0)
-
-  const { data, error } = await supabase.from('compras').insert([{
+    .eq('empresa', empresa).like('numero', 'DEU-%')
+  const numero = `DEU-${String((count || 0) + 1).padStart(5, '0')}`
+  const deudaTotal = total_manual > 0 ? total_manual : (items ?? []).reduce((a: number, i: { subtotal: number }) => a + (i.subtotal || 0), 0)
+  const insertBase = {
     empresa, numero, proveedor_id: proveedor_id || null, proveedor_nombre,
-    items, total, notas: notas || '', fecha_esperada: fecha_esperada || null,
-    estado: 'pendiente',
+    items: items ?? [], total: deudaTotal, notas: notas || '',
+    fecha_esperada: null, estado: modoStock === 'pendiente' ? 'pendiente' : 'recibido',
+    nro_factura: nro_factura || null, fecha_factura: fecha_factura || null,
+    condicion_pago: condicion_pago || 'contado',
+    fecha_vencimiento: fecha_vencimiento || null,
+    estado_pago: estado_pago || 'pendiente',
+    monto_pagado: monto_pagado || null,
+  }
+  // undefined -> no viene del formulario nuevo (llamador viejo) => NULL
+  // ("no se sabe"), distinto de 0 ("se cargó y no tenía IVA") — ver
+  // sql/2026-09-compras-iva.sql.
+  let { data, error } = await supabase.from('compras').insert([{
+    ...insertBase, monto_iva: monto_iva ?? null, monto_perc_iva: monto_perc_iva ?? null,
   }]).select().single()
-
+  // Si todavía no se corrió esa migración, las columnas no existen — reintentar
+  // sin ellas para no romper la carga mientras tanto (el IVA de esta compra
+  // puntual se pierde, pero no la carga entera).
+  if (error?.message?.includes('monto_iva') || error?.message?.includes('monto_perc_iva')) {
+    ;({ data, error } = await supabase.from('compras').insert([insertBase]).select().single())
+  }
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+  if (modoStock === 'sumar') await sumarStockItems(items ?? [], `Compra ${numero}`)
   return NextResponse.json(data)
+}
+
+// Suma al stock los ítems de una compra que llegó. El trigger de gemelos
+// (productos_espejar_gemelo) copia el stock a la fila de la otra empresa.
+async function sumarStockItems(items: { producto_id?: string; nombre: string; cantidad: number }[], motivo: string) {
+  for (const item of items) {
+    if (!item.producto_id || !(item.cantidad > 0)) continue
+    const { data: prod } = await supabase
+      .from('productos').select('id, stock, nombre, empresa').eq('id', item.producto_id).single()
+    if (!prod) continue
+    const nuevoStock = (prod.stock || 0) + item.cantidad
+    await supabase.from('productos').update({ stock: nuevoStock }).eq('id', prod.id)
+    await supabase.from('movimientos_stock').insert([{
+      empresa: prod.empresa, producto_id: prod.id,
+      nombre: `${prod.nombre} — ${motivo}`, delta: item.cantidad,
+      nuevo_stock: nuevoStock, modo: 'agregar',
+    }])
+  }
 }
 
 async function putHandler(req: NextRequest) {
@@ -167,30 +159,10 @@ async function putHandler(req: NextRequest) {
     }
   }
 
-  // Al marcar como recibido: incrementar stock de productos
+  // Al marcar como recibido (llegó la mercadería): sumar al stock. El update
+  // condicionado de arriba garantiza que esto pasa una sola vez por compra.
   if (estado === 'recibido' && itemsRecibidos?.length) {
-    for (const item of itemsRecibidos as { producto_id?: string; nombre: string; cantidad: number }[]) {
-      if (!item.producto_id) continue
-      const { data: prod } = await supabase
-        .from('productos').select('id, stock, nombre, empresa').eq('id', item.producto_id).single()
-      if (!prod) continue
-
-      const nuevoStock = (prod.stock || 0) + item.cantidad
-      await supabase.from('productos').update({ stock: nuevoStock }).eq('id', prod.id)
-      await supabase.from('movimientos_stock').insert([{
-        empresa: prod.empresa, producto_id: prod.id,
-        nombre: `${prod.nombre} — Compra recibida`, delta: item.cantidad,
-        nuevo_stock: nuevoStock, modo: 'agregar',
-      }])
-
-      // Sync contraparte
-      const otra = prod.empresa === 'aroma' ? 'lavid' : 'aroma'
-      const { data: contra } = await supabase
-        .from('productos').select('id, stock').eq('nombre', prod.nombre).eq('empresa', otra).single()
-      if (contra) {
-        await supabase.from('productos').update({ stock: nuevoStock }).eq('id', contra.id)
-      }
-    }
+    await sumarStockItems(itemsRecibidos, 'Compra recibida')
   }
 
   return NextResponse.json(data)
