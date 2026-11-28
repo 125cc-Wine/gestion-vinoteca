@@ -458,17 +458,28 @@ export default function ComprasPage() {
     setDetalle(data)
   }
 
+  // Compras con un cambio de estado en curso: evita que un doble clic mande
+  // dos veces "recibido" (el servidor igual lo rechaza, ver /api/compras).
+  const avanzando = useRef(new Set<string>())
+
   async function avanzarEstado(c: Compra) {
     const nuevoEstado = NEXT_ESTADO[c.estado]
     if (!nuevoEstado) return
+    if (avanzando.current.has(c.id)) return
     if (nuevoEstado === 'recibido' && !confirm('¿Marcar como RECIBIDO e incrementar stock?')) return
-    const res = await fetch('/api/compras', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: c.id, estado: nuevoEstado, items: c.items }),
-    })
-    const data = await res.json()
-    if (data.error) { showToast('Error: ' + data.error); return }
+    avanzando.current.add(c.id)
+    let data: { error?: string }
+    try {
+      const res = await fetch('/api/compras', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: c.id, estado: nuevoEstado, items: c.items }),
+      })
+      data = await res.json()
+    } finally {
+      avanzando.current.delete(c.id)
+    }
+    if (data.error) { showToast('Error: ' + data.error); cargar(empresa); return }
     cargar(empresa)
     showToast(nuevoEstado === 'recibido' ? 'Stock actualizado' : 'Estado actualizado')
   }

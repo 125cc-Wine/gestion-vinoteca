@@ -109,6 +109,22 @@ async function putHandler(req: NextRequest) {
   // pago a proveedor solo actualizaba el estado de la compra: no quedaba
   // ningún rastro en movimientos_caja, así que la plata que salía de la caja
   // física para pagarle a un proveedor era invisible en el arqueo diario.
+  // Marcar "recibido" suma stock, así que solo puede pasar UNA vez por compra.
+  // Antes no se miraba el estado previo: un doble clic (OC-00001, 19/9) sumó
+  // la mercadería dos veces. El cambio de estado se hace con un update
+  // condicionado (estado distinto de 'recibido'), que es atómico en la base:
+  // si dos pedidos llegan juntos, solo uno encuentra la fila y suma el stock.
+  if (estado === 'recibido') {
+    const { data: marcada, error: errMarca } = await supabase
+      .from('compras').update({ estado: 'recibido' })
+      .eq('id', id).neq('estado', 'recibido')
+      .select('id')
+    if (errMarca) return NextResponse.json({ error: errMarca.message }, { status: 500 })
+    if (!marcada?.length) {
+      return NextResponse.json({ error: 'Esta compra ya estaba recibida: el stock no se volvió a sumar.' }, { status: 409 })
+    }
+  }
+
   let previoMontoPagado = 0
   let compraPrevia: { empresa?: string; numero?: string; proveedor_nombre?: string; monto_pagado?: number } | null = null
   if (medio_pago) {
