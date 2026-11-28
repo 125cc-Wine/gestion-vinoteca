@@ -1,0 +1,65 @@
+[
+  {
+    "id": 11894,
+    "name": "Tapiz Reserve Cabernet Sauvignon",
+    "stock_quantity": 11,
+    "stock_status": "instock",
+    "manage_stock": true
+  },
+  {
+    "id": 11438,
+    "name": "Tapiz Reserve Malbec",
+    "stock_quantity": 0,
+    "stock_status": "outofstock",
+    "manage_stock": true
+  },
+  {
+    "id": 10900,
+    "name": "TAPIZ - Alta Collection Chardonnay",
+    "stock_quantity": 5,
+    "stock_status": "instock",
+    "manage_stock": true
+  },
+  {
+    "id": 10897,
+    "name": "TAPIZ - Alta Collection Cabernet Sauvignon",
+    "stock_quantity": 4,
+    "stock_status": "instock",
+    "manage_stock": true
+  },
+  {
+    "id": 2677,
+    "name": "TAPIZ - Clasico Pinot Noir",
+    "stock_quantity": 49,
+    "stock_status": "instock",
+    "manage_stock": true
+  },
+  {
+    "id": 2671,
+    "name": "TAPIZ - Classic Syrah",
+    "stock_quantity": 0,
+    "stock_status": "outofstock",
+    "manage_stock": true
+  },
+  {
+    "id": 2667,
+    "name": "TAPIZ - Classic Cabernet Sauvignon",
+    "stock_quantity": 6,
+    "stock_status": "instock",
+    "manage_stock": true
+  },
+  {
+    "id": 2535,
+    "name": "Tapiz Selección de Barricas",
+    "stock_quantity": 10,
+    "stock_status": "instock",
+    "manage_stock": true
+  },
+  {
+    "id": 2537,
+    "name": "TAPIZ  Las Notas de Jean Claude",
+    "stock_quantity": 4,
+    "stock_status": "instock",
+    "manage_stock": true
+  }
+]
