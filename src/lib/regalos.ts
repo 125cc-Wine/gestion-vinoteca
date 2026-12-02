@@ -1,28 +1,27 @@
 import 'server-only'
 import { supabase } from '@/lib/supabase'
 
-// Regalos empresariales (pantalla /regalos, tablas en
-// sql/2026-12-regalos-empresariales.sql).
+// Regalos empresariales (pantalla /regalos, tabla regalos_clientes).
 //
-// Stock: cada fila de regalos_clientes guarda en `descontado` cuánto stock
-// tiene tomado HOY (en unidades de stock, ya multiplicado por caja6/caja12).
-// `reconciliarCliente` calcula lo que debería tener tomado según sus líneas y
-// su estado, y aplica solo la diferencia. Así cualquier edición (cantidades,
-// composición de la categoría, composición propia del cliente, pasar a
+// Las categorías (Cat A, B, C…) son de cada cliente: se arman adentro de su
+// fila, en `lineas` = [{codigo, nombre, cantidad, precio, items}], donde
+// `cantidad` es cuántas cajas de esa categoría le tocan e `items` lo que lleva
+// cada caja. (La tabla regalos_categorias quedó sin uso.)
+//
+// Stock: `descontado` guarda cuánto stock tiene tomado HOY el cliente (en
+// unidades de stock, ya multiplicado por caja6/caja12). `reconciliarCliente`
+// calcula lo que debería tener tomado según sus líneas y su estado, y aplica
+// solo la diferencia. Así cualquier edición (cantidades, composición, pasar a
 // borrador, borrar) deja el stock bien sin descontar dos veces.
 // Si no alcanza el stock, toma lo que hay y el resto queda como faltante: se
 // completa solo en el próximo guardado, cuando entre mercadería.
 
 export interface RegaloItem { producto_id: string; nombre?: string; cantidad: number }
-export interface RegaloCategoria {
-  id: string; empresa: string; temporada: number; codigo: string
-  nombre?: string | null; precio?: number | null; items: RegaloItem[]; orden?: number | null
-}
-export interface RegaloLinea { categoria_id: string; cantidad: number; items?: RegaloItem[] | null; precio?: number | null }
+export interface RegaloLinea { codigo: string; nombre?: string | null; cantidad: number; precio?: number | null; items: RegaloItem[] }
 export interface RegaloCliente {
   id: string; empresa: string; temporada: number; cliente_id: string | null; cliente_nombre: string
   lineas: RegaloLinea[]; descontado: Record<string, number>
-  estado: 'borrador' | 'confirmado' | 'entregado'; notas?: string | null
+  estado: 'borrador' | 'confirmado' | 'entregado'; notas?: string | null; venta_id?: string | null
 }
 
 export function factorUnidad(unidad?: string | null) {
@@ -31,13 +30,12 @@ export function factorUnidad(unidad?: string | null) {
 
 // Unidades de cada producto que necesita el cliente (en unidades del
 // producto, sin factor de caja).
-export function necesidadCliente(c: Pick<RegaloCliente, 'lineas'>, cats: Map<string, RegaloCategoria>) {
+export function necesidadCliente(c: Pick<RegaloCliente, 'lineas'>) {
   const nec = new Map<string, number>()
   for (const l of c.lineas || []) {
     const cant = Number(l.cantidad) || 0
     if (cant <= 0) continue
-    const items = l.items && l.items.length ? l.items : cats.get(l.categoria_id)?.items || []
-    for (const it of items) {
+    for (const it of l.items || []) {
       if (!it.producto_id) continue
       nec.set(it.producto_id, (nec.get(it.producto_id) || 0) + cant * (Number(it.cantidad) || 0))
     }
@@ -45,13 +43,8 @@ export function necesidadCliente(c: Pick<RegaloCliente, 'lineas'>, cats: Map<str
   return nec
 }
 
-export async function categoriasDe(empresa: string, temporada: number) {
-  const { data } = await supabase.from('regalos_categorias').select('*').eq('empresa', empresa).eq('temporada', temporada)
-  return new Map(((data || []) as RegaloCategoria[]).map(c => [c.id, c]))
-}
-
-export async function reconciliarCliente(c: RegaloCliente, cats: Map<string, RegaloCategoria>, forzarBorrador = false) {
-  const objetivoProd = forzarBorrador || c.estado === 'borrador' ? new Map<string, number>() : necesidadCliente(c, cats)
+export async function reconciliarCliente(c: RegaloCliente, forzarBorrador = false) {
+  const objetivoProd = forzarBorrador || c.estado === 'borrador' ? new Map<string, number>() : necesidadCliente(c)
   const descontado: Record<string, number> = { ...(c.descontado || {}) }
   const ids = Array.from(new Set([...Array.from(objetivoProd.keys()), ...Object.keys(descontado)]))
   if (!ids.length) return descontado

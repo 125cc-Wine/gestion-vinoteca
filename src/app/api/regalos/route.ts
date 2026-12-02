@@ -2,15 +2,13 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { supabase } from '@/lib/supabase'
 import { conSyncStockWeb } from '@/lib/woo-stock-cola'
-import { categoriasDe, reconciliarCliente, type RegaloCliente, type RegaloLinea } from '@/lib/regalos'
+import { reconciliarCliente, type RegaloCliente, type RegaloLinea, type RegaloItem } from '@/lib/regalos'
 import { crearVenta } from '@/lib/ventas'
 
-// Regalos empresariales — ver src/lib/regalos.ts.
-// GET  ?empresa=aroma&temporada=2026 -> { categorias, clientes, temporadas }
+// Regalos empresariales — ver src/lib/regalos.ts. Las categorías (A, B, C…)
+// son de cada cliente y viven en regalos_clientes.lineas.
+// GET  ?empresa=aroma&temporada=2026 -> { clientes, temporadas, remitos }
 // POST { accion, ... }:
-//   guardar_categoria { categoria }      (con id = editar; re-ajusta el stock
-//                                         de los clientes que la usan)
-//   borrar_categoria  { id }             (solo si ningún cliente la tiene)
 //   guardar_cliente   { cliente }        (alta/edición + ajuste de stock)
 //   borrar_cliente    { id }             (devuelve el stock y borra)
 //   guardar_armado    { id, armado }     (checklist, no toca stock)
@@ -23,12 +21,11 @@ export async function GET(req: NextRequest) {
   const temporada = Number(req.nextUrl.searchParams.get('temporada')) || new Date().getFullYear()
   if (!empresa) return NextResponse.json({ error: 'empresa requerida' }, { status: 400 })
 
-  const [cats, clis, temps] = await Promise.all([
-    supabase.from('regalos_categorias').select('*').eq('empresa', empresa).eq('temporada', temporada).order('orden').order('codigo'),
+  const [clis, temps] = await Promise.all([
     supabase.from('regalos_clientes').select('*').eq('empresa', empresa).eq('temporada', temporada).order('cliente_nombre'),
-    supabase.from('regalos_categorias').select('temporada').eq('empresa', empresa),
+    supabase.from('regalos_clientes').select('temporada').eq('empresa', empresa),
   ])
-  if (cats.error || clis.error) return NextResponse.json({ error: (cats.error || clis.error)!.message }, { status: 500 })
+  if (clis.error) return NextResponse.json({ error: clis.error.message }, { status: 500 })
   // Remitos generados (para mostrar número/estado y saber si se anuló).
   const ventaIds = (clis.data || []).map(c => c.venta_id).filter(Boolean)
   const remitos: Record<string, { id: string; numero: string; estado: string; total: number; estado_pago: string; facturado: boolean }> = {}
@@ -37,69 +34,49 @@ export async function GET(req: NextRequest) {
     for (const v of vs || []) remitos[v.id] = v
   }
   const temporadas = Array.from(new Set([...(temps.data || []).map(t => t.temporada as number), new Date().getFullYear(), temporada])).sort((a, b) => b - a)
-  return NextResponse.json({ categorias: cats.data, clientes: clis.data, temporadas, remitos })
+  return NextResponse.json({ clientes: clis.data, temporadas, remitos })
 }
 
-function limpiarLineas(lineas: RegaloLinea[] | undefined): RegaloLinea[] {
-  return (lineas || [])
-    .map(l => ({
-      categoria_id: l.categoria_id,
-      cantidad: Math.max(0, Math.floor(Number(l.cantidad) || 0)),
-      ...(l.items && l.items.length ? { items: l.items.filter(i => i.producto_id && Number(i.cantidad) > 0) } : {}),
-      ...(l.precio != null && String(l.precio) !== '' ? { precio: Number(l.precio) } : {}),
-    }))
-    .filter(l => l.categoria_id && (l.cantidad > 0 || (l.items && l.items.length)))
+// Normaliza las categorías del cliente. Código: letras/números en mayúscula,
+// sin repetir dentro del mismo cliente (lo usa la clave del checklist).
+function limpiarLineas(lineas: RegaloLinea[] | undefined): { lineas?: RegaloLinea[]; error?: string } {
+  const out: RegaloLinea[] = []
+  for (const l of lineas || []) {
+    const codigo = String(l.codigo || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4)
+    const items = (l.items || [])
+      .filter((i: RegaloItem) => i.producto_id && Number(i.cantidad) > 0)
+      .map((i: RegaloItem) => ({ producto_id: i.producto_id, nombre: i.nombre, cantidad: Math.floor(Number(i.cantidad)) }))
+    const cantidad = Math.max(0, Math.floor(Number(l.cantidad) || 0))
+    if (!codigo && !items.length && !cantidad) continue          // renglón vacío
+    if (!codigo) return { error: 'Hay una categoría sin código (A, B, C…)' }
+    if (out.some(o => o.codigo === codigo)) return { error: `La categoría ${codigo} está repetida` }
+    out.push({
+      codigo, nombre: String(l.nombre || '').trim() || null, cantidad,
+      precio: l.precio != null && String(l.precio) !== '' ? Number(l.precio) : null, items,
+    })
+  }
+  return { lineas: out.sort((a, b) => a.codigo.localeCompare(b.codigo)) }
+}
+
+async function remitoVigente(ventaId?: string | null) {
+  if (!ventaId) return null
+  const { data: v } = await supabase.from('ventas').select('numero, estado').eq('id', ventaId).maybeSingle()
+  return v && v.estado !== 'cancelado' ? v : null
 }
 
 async function postHandler(req: NextRequest) {
   const body = await req.json().catch(() => ({}))
   const { accion } = body
 
-  if (accion === 'guardar_categoria') {
-    const c = body.categoria || {}
-    if (!c.empresa || !c.temporada || !String(c.codigo || '').trim()) return NextResponse.json({ error: 'Faltan datos de la categoría' }, { status: 400 })
-    const fila = {
-      empresa: c.empresa, temporada: Number(c.temporada), codigo: String(c.codigo).trim().toUpperCase(),
-      nombre: c.nombre || null, precio: Number(c.precio) || 0, orden: Number(c.orden) || 0,
-      items: (c.items || []).filter((i: { producto_id?: string; cantidad?: number }) => i.producto_id && Number(i.cantidad) > 0),
-      updated_at: new Date().toISOString(),
-    }
-    const q = c.id
-      ? supabase.from('regalos_categorias').update(fila).eq('id', c.id).select().single()
-      : supabase.from('regalos_categorias').insert([fila]).select().single()
-    const { data, error } = await q
-    if (error) return NextResponse.json({ error: error.code === '23505' ? `Ya existe la categoría ${fila.codigo} en ${fila.temporada}` : error.message }, { status: 400 })
-
-    // Cambió la composición estándar: re-ajustar a los clientes que la usan
-    // sin composición propia.
-    if (c.id) {
-      const cats = await categoriasDe(fila.empresa, fila.temporada)
-      const { data: clis } = await supabase.from('regalos_clientes').select('*').eq('empresa', fila.empresa).eq('temporada', fila.temporada)
-      for (const cli of (clis || []) as RegaloCliente[]) {
-        if (cli.lineas?.some(l => l.categoria_id === c.id && !(l.items && l.items.length))) await reconciliarCliente(cli, cats)
-      }
-    }
-    return NextResponse.json(data)
-  }
-
-  if (accion === 'borrar_categoria') {
-    const { data: cat } = await supabase.from('regalos_categorias').select('*').eq('id', body.id).single()
-    if (!cat) return NextResponse.json({ error: 'Categoría no encontrada' }, { status: 404 })
-    const { data: clis } = await supabase.from('regalos_clientes').select('cliente_nombre, lineas').eq('empresa', cat.empresa).eq('temporada', cat.temporada)
-    const usan = (clis || []).filter(c => (c.lineas as RegaloLinea[] || []).some(l => l.categoria_id === cat.id && l.cantidad > 0))
-    if (usan.length) return NextResponse.json({ error: `La tienen ${usan.length} cliente(s) (${usan.slice(0, 3).map(u => u.cliente_nombre).join(', ')}${usan.length > 3 ? '…' : ''}). Sacásela primero.` }, { status: 400 })
-    const { error } = await supabase.from('regalos_categorias').delete().eq('id', cat.id)
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 })
-    return NextResponse.json({ ok: true })
-  }
-
   if (accion === 'guardar_cliente') {
     const c = body.cliente || {}
     if (!c.empresa || !c.temporada || !String(c.cliente_nombre || '').trim()) return NextResponse.json({ error: 'Falta el cliente' }, { status: 400 })
+    const lim = limpiarLineas(c.lineas)
+    if (lim.error) return NextResponse.json({ error: lim.error }, { status: 400 })
     const estado = ['borrador', 'confirmado', 'entregado'].includes(c.estado) ? c.estado : 'confirmado'
     const fila = {
       empresa: c.empresa, temporada: Number(c.temporada), cliente_id: c.cliente_id || null,
-      cliente_nombre: String(c.cliente_nombre).trim(), lineas: limpiarLineas(c.lineas),
+      cliente_nombre: String(c.cliente_nombre).trim(), lineas: lim.lineas,
       estado, notas: c.notas || null, updated_at: new Date().toISOString(),
     }
     if (!c.id && fila.cliente_id) {
@@ -111,12 +88,11 @@ async function postHandler(req: NextRequest) {
       : supabase.from('regalos_clientes').insert([fila]).select().single()
     const { data, error } = await q
     if (error) return NextResponse.json({ error: error.message }, { status: 500 })
-    const cats = await categoriasDe(fila.empresa, fila.temporada)
-    const descontado = await reconciliarCliente(data as RegaloCliente, cats)
+    const descontado = await reconciliarCliente(data as RegaloCliente)
     return NextResponse.json({ ...data, descontado })
   }
 
-  // Checklist de armado: { id, armado: { "<categoria_id>:<producto_id>": unidades puestas } }.
+  // Checklist de armado: { id, armado: { "<codigo>:<producto_id>": unidades puestas } }.
   // Solo marca avance, no toca stock (el stock ya se descontó al confirmar).
   if (accion === 'guardar_armado') {
     const armado: Record<string, number> = {}
@@ -132,10 +108,8 @@ async function postHandler(req: NextRequest) {
   if (accion === 'generar_remito') {
     const { data: cli } = await supabase.from('regalos_clientes').select('*').eq('id', body.id).single()
     if (!cli) return NextResponse.json({ error: 'No encontrado' }, { status: 404 })
-    if (cli.venta_id) {
-      const { data: v } = await supabase.from('ventas').select('numero, estado').eq('id', cli.venta_id).maybeSingle()
-      if (v && v.estado !== 'cancelado') return NextResponse.json({ error: `Ya tiene el remito ${v.numero}. Para rehacerlo, anulalo primero en Ventas.` }, { status: 400 })
-    }
+    const ya = await remitoVigente(cli.venta_id)
+    if (ya) return NextResponse.json({ error: `Ya tiene el remito ${ya.numero}. Para rehacerlo, anulalo primero en Ventas.` }, { status: 400 })
     if (cli.estado === 'borrador') return NextResponse.json({ error: 'Está en borrador (sin stock tomado): confirmalo antes de remitir.' }, { status: 400 })
     const estado_pago = body.estado_pago
     if (!['pagado', 'pendiente', 'cuenta_corriente'].includes(estado_pago)) return NextResponse.json({ error: 'Elegí el estado de pago' }, { status: 400 })
@@ -143,10 +117,9 @@ async function postHandler(req: NextRequest) {
     const condicion_venta = estado_pago === 'cuenta_corriente' ? 'Cta. Cte.' : body.condicion_venta
     if (!condicion_venta) return NextResponse.json({ error: 'Elegí la condición de venta' }, { status: 400 })
 
-    const cats = await categoriasDe(cli.empresa, cli.temporada)
     const lineas = ((cli.lineas || []) as RegaloLinea[]).filter(l => Number(l.cantidad) > 0)
     if (!lineas.length) return NextResponse.json({ error: 'No tiene regalos cargados' }, { status: 400 })
-    const pids = Array.from(new Set(lineas.flatMap(l => ((l.items && l.items.length ? l.items : cats.get(l.categoria_id)?.items) || []).map(i => i.producto_id))))
+    const pids = Array.from(new Set(lineas.flatMap(l => (l.items || []).map(i => i.producto_id))))
     const { data: prods } = pids.length ? await supabase.from('productos').select('id, nombre').in('id', pids) : { data: [] }
     const nom = new Map((prods || []).map(p => [p.id as string, p.nombre as string]))
 
@@ -154,14 +127,13 @@ async function postHandler(req: NextRequest) {
     // $0 con producto_id (para costos/reportes y para que el remito diga qué
     // lleva). Nada de esto mueve stock: la venta va con regalo_id.
     const items: { producto_id: string | null; nombre: string; cantidad: number; precio_unitario: number; descuento: number; subtotal: number }[] = []
-    for (const l of lineas.sort((a, b) => (cats.get(a.categoria_id)?.codigo || '').localeCompare(cats.get(b.categoria_id)?.codigo || ''))) {
-      const cat = cats.get(l.categoria_id)
+    for (const l of lineas) {
       const cajas = Number(l.cantidad)
-      const precio = Number(l.precio ?? cat?.precio ?? 0)
-      items.push({ producto_id: null, nombre: `Caja navideña Cat ${cat?.codigo || '?'}${cat?.nombre ? ' — ' + cat.nombre : ''}`, cantidad: cajas, precio_unitario: precio, descuento: 0, subtotal: cajas * precio })
-      for (const it of (l.items && l.items.length ? l.items : cat?.items) || []) {
+      const precio = Number(l.precio ?? 0)
+      items.push({ producto_id: null, nombre: `Caja navideña Cat ${l.codigo}${l.nombre ? ' — ' + l.nombre : ''}`, cantidad: cajas, precio_unitario: precio, descuento: 0, subtotal: cajas * precio })
+      for (const it of l.items || []) {
         if (!it.producto_id || !(Number(it.cantidad) > 0)) continue
-        items.push({ producto_id: it.producto_id, nombre: `  Contenido Cat ${cat?.codigo || '?'}: ${nom.get(it.producto_id) || it.nombre || 'Producto'}`, cantidad: cajas * Number(it.cantidad), precio_unitario: 0, descuento: 0, subtotal: 0 })
+        items.push({ producto_id: it.producto_id, nombre: `  Contenido Cat ${l.codigo}: ${nom.get(it.producto_id) || it.nombre || 'Producto'}`, cantidad: cajas * Number(it.cantidad), precio_unitario: 0, descuento: 0, subtotal: 0 })
       }
     }
     const total = items.reduce((s, i) => s + i.subtotal, 0)
@@ -180,12 +152,9 @@ async function postHandler(req: NextRequest) {
   if (accion === 'borrar_cliente') {
     const { data: cli } = await supabase.from('regalos_clientes').select('*').eq('id', body.id).single()
     if (!cli) return NextResponse.json({ error: 'No encontrado' }, { status: 404 })
-    if (cli.venta_id) {
-      const { data: v } = await supabase.from('ventas').select('numero, estado').eq('id', cli.venta_id).maybeSingle()
-      if (v && v.estado !== 'cancelado') return NextResponse.json({ error: `Tiene el remito ${v.numero}: anulalo primero en Ventas.` }, { status: 400 })
-    }
-    const cats = await categoriasDe(cli.empresa, cli.temporada)
-    await reconciliarCliente(cli as RegaloCliente, cats, true)   // devuelve todo al depósito
+    const ya = await remitoVigente(cli.venta_id)
+    if (ya) return NextResponse.json({ error: `Tiene el remito ${ya.numero}: anulalo primero en Ventas.` }, { status: 400 })
+    await reconciliarCliente(cli as RegaloCliente, true)   // devuelve todo al depósito
     const { error } = await supabase.from('regalos_clientes').delete().eq('id', cli.id)
     if (error) return NextResponse.json({ error: error.message }, { status: 500 })
     return NextResponse.json({ ok: true })

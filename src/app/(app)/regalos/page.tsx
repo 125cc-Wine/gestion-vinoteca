@@ -3,12 +3,14 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 // Regalos empresariales (Navidad).
-// - Categorías: cajas tipo (A, B, C, D…) con su composición estándar.
-// - Clientes: cuántos regalos de cada categoría le tocan a cada uno; cualquier
-//   cliente puede tener su propia composición de una categoría.
+// - Cada cliente arma SUS categorías (Cat A, B, C…): nombre, cuántas cajas,
+//   precio por caja y qué vinos lleva cada caja. No hay cajas comunes; para no
+//   cargar de cero se pueden copiar las de otro cliente.
 // - Stock: al guardar un cliente confirmado se descuenta del depósito solo la
 //   diferencia con lo ya descontado (ver src/lib/regalos.ts). "Borrador" no
-//   toca stock; borrar un cliente lo devuelve.
+//   toca stock; quitar un cliente lo devuelve.
+// - Armado de cajas: checklist por cliente/categoría/producto.
+// - Remito: se genera en Ventas con regalo_id y NO vuelve a mover stock.
 
 const T = {
   bg: '#F5F1EC', surface: '#FFFFFF', border: '#DDD0C0', border2: '#C8BAA8',
@@ -31,20 +33,31 @@ const INP: React.CSSProperties = {
 const LBL: React.CSSProperties = { display: 'block', fontSize: 11, fontWeight: 600, color: T.muted, textTransform: 'uppercase', letterSpacing: 0.4, marginBottom: 5 }
 
 interface Item { producto_id: string; nombre?: string; cantidad: number }
-interface Categoria { id: string; empresa: string; temporada: number; codigo: string; nombre?: string | null; precio?: number | null; items: Item[]; orden?: number | null }
-interface Linea { categoria_id: string; cantidad: number; items?: Item[] | null; precio?: number | null }
+interface Linea { codigo: string; nombre?: string | null; cantidad: number; precio?: number | null; items: Item[] }
 interface RegCliente {
   id: string; empresa: string; temporada: number; cliente_id: string | null; cliente_nombre: string
-  lineas: Linea[]; descontado: Record<string, number>; armado?: Record<string, number>; estado: 'borrador' | 'confirmado' | 'entregado'; notas?: string | null; venta_id?: string | null
+  lineas: Linea[]; descontado: Record<string, number>; armado?: Record<string, number>
+  estado: 'borrador' | 'confirmado' | 'entregado'; notas?: string | null; venta_id?: string | null
 }
 interface Remito { id: string; numero: string; estado: string; total: number; estado_pago: string; facturado: boolean }
-const CONDICIONES = ['Contado', 'Transferencia', 'Cheque', 'Tarjeta Débito', 'Tarjeta Crédito', 'QR', 'Billetera Virtual MercadoPago']
 interface Cliente { id: string; nombre: string; apellido?: string; razon_social?: string }
 interface Producto { id: string; nombre: string; bodega?: string; stock?: number; unidad_medida?: string | null; precio_venta?: number }
 
+const CONDICIONES = ['Contado', 'Transferencia', 'Cheque', 'Tarjeta Débito', 'Tarjeta Crédito', 'QR', 'Billetera Virtual MercadoPago']
 const fmt = (n: number) => '$' + Math.round(n).toLocaleString('es-AR')
 const factor = (u?: string | null) => (u === 'caja12' ? 12 : u === 'caja6' ? 6 : u === 'caja4' ? 4 : 1)
 const nombreCliente = (c: Cliente) => c.razon_social || `${c.nombre}${c.apellido ? ' ' + c.apellido : ''}`
+const ordenCod = (a: string, b: string) => a.localeCompare(b, 'es', { numeric: true })
+function proximoCodigo(lineas: Linea[]) {
+  const usados = new Set(lineas.map(l => (l.codigo || '').toUpperCase()))
+  for (const c of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') if (!usados.has(c)) return c
+  return ''
+}
+const lineaVacia = (codigo: string): Linea => ({ codigo, nombre: '', cantidad: 0, precio: null, items: [] })
+// Forma comparable de las categorías (para saber si hay cambios sin guardar).
+const canon = (ls: Linea[]) => JSON.stringify(ls.map(l => [l.codigo, (l.nombre || '').trim(), Number(l.cantidad) || 0, l.precio ?? null, l.items.map(i => [i.producto_id, Number(i.cantidad) || 0])]))
+// Una categoría recién agregada y sin tocar no se guarda.
+const conDatos = (l: Linea) => !!(l.items.length || l.cantidad || (l.nombre || '').trim() || l.precio != null)
 
 function btn(v: 'default' | 'accent' | 'ghost' | 'danger' | 'green', wine: string, ex: React.CSSProperties = {}): React.CSSProperties {
   const b = {
@@ -58,39 +71,34 @@ function btn(v: 'default' | 'accent' | 'ghost' | 'danger' | 'green', wine: strin
 }
 
 // Necesidad de un cliente por producto (unidades del producto, sin factor).
-function necesidad(c: Pick<RegCliente, 'lineas'>, cats: Map<string, Categoria>) {
+function necesidad(c: Pick<RegCliente, 'lineas'>) {
   const m = new Map<string, number>()
   for (const l of c.lineas || []) {
     const cant = Number(l.cantidad) || 0
     if (cant <= 0) continue
-    const items = l.items && l.items.length ? l.items : cats.get(l.categoria_id)?.items || []
-    for (const it of items) if (it.producto_id) m.set(it.producto_id, (m.get(it.producto_id) || 0) + cant * (Number(it.cantidad) || 0))
+    for (const it of l.items || []) if (it.producto_id) m.set(it.producto_id, (m.get(it.producto_id) || 0) + cant * (Number(it.cantidad) || 0))
   }
   return m
 }
+const valorCliente = (r: Pick<RegCliente, 'lineas'>) => (r.lineas || []).reduce((s, l) => s + (Number(l.cantidad) || 0) * Number(l.precio ?? 0), 0)
+const regalosCliente = (r: Pick<RegCliente, 'lineas'>) => (r.lineas || []).reduce((s, l) => s + (Number(l.cantidad) || 0), 0)
 
 // Checklist de armado: por cada categoría del cliente, cada producto con el
-// total a poner (cajas × cantidad por caja). La clave "<cat>:<prod>" es la
-// que guarda regalos_clientes.armado.
+// total a poner (cajas × cantidad por caja). La clave "<codigo>:<producto>" es
+// la que guarda regalos_clientes.armado.
 interface Tarea { key: string; pid: string; nombre: string; porCaja: number; total: number }
-interface GrupoArmado { cat: Categoria | undefined; catId: string; cajas: number; propia: boolean; tareas: Tarea[] }
-function tareasCliente(r: RegCliente, cats: Map<string, Categoria>, prods: Map<string, Producto>): GrupoArmado[] {
-  const grupos: GrupoArmado[] = []
-  for (const l of r.lineas || []) {
-    const cajas = Number(l.cantidad) || 0
-    if (cajas <= 0) continue
-    const cat = cats.get(l.categoria_id)
-    const propia = !!(l.items && l.items.length)
-    const items = propia ? (l.items as Item[]) : cat?.items || []
-    grupos.push({
-      cat, catId: l.categoria_id, cajas, propia,
-      tareas: items.filter(it => it.producto_id && it.cantidad > 0).map(it => ({
-        key: `${l.categoria_id}:${it.producto_id}`, pid: it.producto_id,
-        nombre: prods.get(it.producto_id)?.nombre || it.nombre || 'Producto', porCaja: it.cantidad, total: cajas * it.cantidad,
+interface GrupoArmado { codigo: string; nombre?: string | null; cajas: number; tareas: Tarea[] }
+function tareasCliente(r: RegCliente, prods: Map<string, Producto>): GrupoArmado[] {
+  return (r.lineas || [])
+    .filter(l => Number(l.cantidad) > 0)
+    .map(l => ({
+      codigo: l.codigo, nombre: l.nombre, cajas: Number(l.cantidad),
+      tareas: (l.items || []).filter(it => it.producto_id && it.cantidad > 0).map(it => ({
+        key: `${l.codigo}:${it.producto_id}`, pid: it.producto_id,
+        nombre: prods.get(it.producto_id)?.nombre || it.nombre || 'Producto', porCaja: it.cantidad, total: Number(l.cantidad) * it.cantidad,
       })),
-    })
-  }
-  return grupos.sort((a, b) => (a.cat?.codigo || '').localeCompare(b.cat?.codigo || ''))
+    }))
+    .sort((a, b) => ordenCod(a.codigo, b.codigo))
 }
 function progresoArmado(r: RegCliente, grupos: GrupoArmado[]) {
   let hecho = 0, total = 0
@@ -137,16 +145,15 @@ function FilaArmado({ t, puestas, onSet, wine }: { t: Tarea; puestas: number; on
 }
 
 // ─── Buscador con lista flotante (clientes y productos) ───────────────────────
-function Buscador<O extends { id: string }>({ opciones, texto, sub, placeholder, onPick, inicial = '', limpiarAlElegir = false }: {
+function Buscador<O extends { id: string }>({ opciones, texto, sub, placeholder, onPick, limpiarAlElegir = false }: {
   opciones: O[]; texto: (o: O) => string; sub?: (o: O) => string; placeholder: string
-  onPick: (o: O) => void; inicial?: string; limpiarAlElegir?: boolean
+  onPick: (o: O) => void; limpiarAlElegir?: boolean
 }) {
-  const [q, setQ] = useState(inicial)
+  const [q, setQ] = useState('')
   const [open, setOpen] = useState(false)
   const [pos, setPos] = useState({ top: 0, left: 0, width: 280 })
   const inp = useRef<HTMLInputElement>(null)
   const lista = useRef<HTMLDivElement>(null)
-  useEffect(() => { setQ(inicial) }, [inicial])
   useEffect(() => {
     const h = (e: MouseEvent) => { const t = e.target as Node; if (!inp.current?.contains(t) && !lista.current?.contains(t)) setOpen(false) }
     document.addEventListener('mousedown', h); return () => document.removeEventListener('mousedown', h)
@@ -173,12 +180,12 @@ function Buscador<O extends { id: string }>({ opciones, texto, sub, placeholder,
   )
 }
 
-// ─── Editor de composición (lista de productos + cantidad) ────────────────────
+// ─── Editor de lo que lleva una caja (productos + cantidad por caja) ──────────
 function EditorItems({ items, onChange, productos, wine }: { items: Item[]; onChange: (i: Item[]) => void; productos: Producto[]; wine: string }) {
   const porId = useMemo(() => new Map(productos.map(p => [p.id, p])), [productos])
   return (
     <div>
-      {items.length === 0 && <div style={{ fontSize: 13, color: T.dim, padding: '6px 0 10px' }}>Sin productos todavía.</div>}
+      {items.length === 0 && <div style={{ fontSize: 13, color: T.dim, padding: '4px 0 8px' }}>Todavía no lleva productos.</div>}
       {items.map((it, i) => {
         const p = porId.get(it.producto_id)
         return (
@@ -187,16 +194,19 @@ function EditorItems({ items, onChange, productos, wine }: { items: Item[]; onCh
               <div style={{ fontWeight: 500, color: T.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p?.nombre || it.nombre || 'Producto'}</div>
               <div style={{ fontSize: 11, color: T.dim }}>{p?.bodega || ''}{p ? ` · stock ${p.stock ?? 0}` : ''}</div>
             </div>
-            <input type="number" min={1} inputMode="numeric" aria-label="Cantidad" value={it.cantidad}
-              onChange={e => onChange(items.map((x, j) => j === i ? { ...x, cantidad: Math.max(0, parseInt(e.target.value) || 0) } : x))}
-              style={{ ...INP, width: 70, textAlign: 'center', padding: '7px 6px' }} />
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: T.muted }}>
+              <input type="number" min={1} inputMode="numeric" aria-label={`Cantidad por caja de ${p?.nombre || 'producto'}`} value={it.cantidad || ''}
+                onChange={e => onChange(items.map((x, j) => j === i ? { ...x, cantidad: Math.max(0, parseInt(e.target.value) || 0) } : x))}
+                style={{ ...INP, width: 62, textAlign: 'center', padding: '7px 4px' }} />
+              por caja
+            </label>
             <button type="button" aria-label="Quitar producto" onClick={() => onChange(items.filter((_, j) => j !== i))}
               style={btn('ghost', wine, { padding: '6px 10px', color: T.red })}>✕</button>
           </div>
         )
       })}
-      <div style={{ marginTop: 10 }}>
-        <Buscador opciones={productos} texto={p => p.nombre} sub={p => `${p.bodega || ''} · stock ${p.stock ?? 0}`} placeholder="+ Agregar producto…" limpiarAlElegir
+      <div style={{ marginTop: 8 }}>
+        <Buscador opciones={productos} texto={p => p.nombre} sub={p => `${p.bodega || ''} · stock ${p.stock ?? 0}`} placeholder="+ Agregar producto a la caja…" limpiarAlElegir
           onPick={p => {
             const ya = items.findIndex(x => x.producto_id === p.id)
             if (ya >= 0) onChange(items.map((x, j) => j === ya ? { ...x, cantidad: x.cantidad + 1 } : x))
@@ -211,14 +221,14 @@ function Modal({ titulo, onClose, children, pie, ancho = 560 }: { titulo: string
   useEffect(() => { const h = (e: KeyboardEvent) => e.key === 'Escape' && onClose(); window.addEventListener('keydown', h); return () => window.removeEventListener('keydown', h) }, [onClose])
   return (
     <div role="dialog" aria-modal="true" aria-label={titulo} onMouseDown={e => e.target === e.currentTarget && onClose()}
-      style={{ position: 'fixed', inset: 0, background: 'rgba(26,18,16,0.45)', zIndex: 9000, display: 'flex', alignItems: 'flex-start', justifyContent: 'center', padding: '5vh 12px', overflowY: 'auto' }}>
+      style={{ position: 'fixed', inset: 0, background: 'rgba(26,18,16,0.45)', zIndex: 9000, display: 'flex', alignItems: 'flex-start', justifyContent: 'center', padding: '4vh 12px', overflowY: 'auto' }}>
       <div style={{ background: T.surface, borderRadius: 12, width: '100%', maxWidth: ancho, boxShadow: '0 20px 50px rgba(26,18,16,0.25)' }}>
         <div style={{ padding: '16px 20px', borderBottom: `1px solid ${T.border}`, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: T.text }}>{titulo}</h2>
           <button aria-label="Cerrar" onClick={onClose} style={{ background: 'none', border: 'none', fontSize: 20, color: T.muted, cursor: 'pointer', padding: 4 }}>×</button>
         </div>
         <div style={{ padding: 20 }}>{children}</div>
-        <div style={{ padding: '14px 20px', borderTop: `1px solid ${T.border}`, display: 'flex', justifyContent: 'flex-end', gap: 8 }}>{pie}</div>
+        <div style={{ padding: '14px 20px', borderTop: `1px solid ${T.border}`, display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8, flexWrap: 'wrap', position: 'sticky', bottom: 0, background: T.surface, borderRadius: '0 0 12px 12px' }}>{pie}</div>
       </div>
     </div>
   )
@@ -230,18 +240,15 @@ const ESTADOS: Record<RegCliente['estado'], { label: string; bg: string; bd: str
   entregado: { label: 'Entregado', bg: T.greenBg, bd: T.greenBd, color: T.green },
 }
 
-// Celda de cantidad editable en la grilla: guarda al salir del campo.
-function CeldaCantidad({ valor, personalizada, onGuardar }: { valor: number; personalizada: boolean; onGuardar: (n: number) => void }) {
+// Celda de cantidad de cajas en la grilla: guarda al salir del campo.
+function CeldaCantidad({ valor, titulo, onGuardar }: { valor: number; titulo: string; onGuardar: (n: number) => void }) {
   const [v, setV] = useState(String(valor || ''))
   useEffect(() => { setV(String(valor || '')) }, [valor])
   function commit() { const n = Math.max(0, parseInt(v) || 0); if (n !== (valor || 0)) onGuardar(n); else setV(String(valor || '')) }
   return (
-    <div style={{ position: 'relative', display: 'inline-block' }}>
-      <input type="number" min={0} inputMode="numeric" value={v} placeholder="0" aria-label="Cantidad de regalos"
-        onChange={e => setV(e.target.value)} onBlur={commit} onKeyDown={e => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-        style={{ ...INP, width: 64, textAlign: 'center', padding: '7px 4px', fontWeight: valor ? 600 : 400, borderColor: personalizada ? T.gold : T.border, background: personalizada ? T.goldBg : T.surface }} />
-      {personalizada && <span title="Composición propia de este cliente" style={{ position: 'absolute', top: -6, right: -6, background: T.gold, color: '#fff', borderRadius: 8, fontSize: 9, fontWeight: 700, padding: '1px 4px' }}>✎</span>}
-    </div>
+    <input type="number" min={0} inputMode="numeric" value={v} placeholder="0" aria-label={titulo} title={titulo}
+      onChange={e => setV(e.target.value)} onBlur={commit} onKeyDown={e => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+      style={{ ...INP, width: 64, textAlign: 'center', padding: '7px 4px', fontWeight: valor ? 600 : 400 }} />
   )
 }
 
@@ -249,24 +256,21 @@ export default function RegalosPage() {
   const [empresa, setEmpresa] = useState('aroma')
   const [temporada, setTemporada] = useState(new Date().getFullYear())
   const [temporadas, setTemporadas] = useState<number[]>([new Date().getFullYear()])
-  const [tab, setTab] = useState<'clientes' | 'armado' | 'categorias' | 'resumen'>('clientes')
+  const [tab, setTab] = useState<'clientes' | 'armado' | 'resumen'>('clientes')
   const [abierto, setAbierto] = useState<string | null>(null)
   const [filtroArmado, setFiltroArmado] = useState<'pendientes' | 'todos'>('pendientes')
-  const [categorias, setCategorias] = useState<Categoria[]>([])
   const [regs, setRegs] = useState<RegCliente[]>([])
   const [clientes, setClientes] = useState<Cliente[]>([])
   const [productos, setProductos] = useState<Producto[]>([])
+  const [remitos, setRemitos] = useState<Record<string, Remito>>({})
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null)
   const [busca, setBusca] = useState('')
-  const [editCat, setEditCat] = useState<Partial<Categoria> | null>(null)
   const [editCli, setEditCli] = useState<RegCliente | null>(null)
+  const [cerrarSinGuardar, setCerrarSinGuardar] = useState(false)
   const [borrarCli, setBorrarCli] = useState<RegCliente | null>(null)
-  const [remitos, setRemitos] = useState<Record<string, Remito>>({})
   const [remForm, setRemForm] = useState({ estado_pago: '', condicion: '' })
-  // Remito vigente de un cliente (uno anulado en Ventas no cuenta: se puede rehacer).
-  const remitoDe = (r: Pick<RegCliente, 'venta_id'>) => { const v = r.venta_id ? remitos[r.venta_id] : undefined; return v && v.estado !== 'cancelado' ? v : null }
 
   // Guardados en fila (uno a la vez) leyendo siempre la versión más nueva de
   // cada cliente: pasar rápido de un casillero a otro no pisa lo anterior.
@@ -278,40 +282,24 @@ export default function RegalosPage() {
     cola.current = p.catch(() => null)
     return p
   }
+  function setRegsYa(nuevos: RegCliente[]) { regsRef.current = nuevos; setRegs(nuevos) }
 
   const W = BRAND[empresa] || BRAND.aroma
-
-  // Marca de armado: se ve al instante y se guarda en fila con el mapa más nuevo.
-  function setArmado(id: string, cambios: Record<string, number>) {
-    const nuevos = regsRef.current.map(x => x.id === id ? { ...x, armado: { ...(x.armado || {}), ...cambios } } : x)
-    regsRef.current = nuevos
-    setRegs(nuevos)
-    encolar(async () => {
-      const r = regsRef.current.find(x => x.id === id)
-      if (!r) return
-      const res = await fetch('/api/regalos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accion: 'guardar_armado', id, armado: r.armado || {} }) }).catch(() => null)
-      if (!res || !res.ok) aviso('No se pudo guardar la marca de armado — revisá la conexión', true)
-    })
-  }
-  const cats = useMemo(() => new Map(categorias.map(c => [c.id, c])), [categorias])
   const prodPorId = useMemo(() => new Map(productos.map(p => [p.id, p])), [productos])
+  const remitoDe = (r: Pick<RegCliente, 'venta_id'>) => { const v = r.venta_id ? remitos[r.venta_id] : undefined; return v && v.estado !== 'cancelado' ? v : null }
 
   function aviso(msg: string, error = false) { setToast({ msg, error }); setTimeout(() => setToast(null), error ? 5000 : 2800) }
 
-  async function cargar(e: string, t: number, conCatalogos = false) {
+  async function cargar(e: string, t: number, conClientes = false) {
     setLoading(true)
-    const reqs: Promise<Response>[] = [fetch(`/api/regalos?empresa=${e}&temporada=${t}`)]
-    if (conCatalogos) reqs.push(fetch('/api/clientes'), fetch(`/api/productos?empresa=${e}`))
-    else reqs.push(fetch(`/api/productos?empresa=${e}`))
-    const res = await Promise.all(reqs)
-    const r = await res[0].json()
-    setCategorias(r.categorias || []); setRegs(r.clientes || []); setTemporadas(r.temporadas || [t]); setRemitos(r.remitos || {})
-    if (conCatalogos) {
-      const cl = await res[1].json(); setClientes(Array.isArray(cl) ? cl : [])
-      const pr = await res[2].json(); setProductos(Array.isArray(pr) ? pr : [])
-    } else {
-      const pr = await res[1].json(); setProductos(Array.isArray(pr) ? pr : [])
-    }
+    const [rr, pr, cl] = await Promise.all([
+      fetch(`/api/regalos?empresa=${e}&temporada=${t}`).then(r => r.json()).catch(() => ({})),
+      fetch(`/api/productos?empresa=${e}`).then(r => r.json()).catch(() => []),
+      conClientes ? fetch('/api/clientes').then(r => r.json()).catch(() => []) : Promise.resolve(null),
+    ])
+    setRegsYa(rr.clientes || []); setTemporadas(rr.temporadas || [t]); setRemitos(rr.remitos || {})
+    setProductos(Array.isArray(pr) ? pr : [])
+    if (cl) setClientes(Array.isArray(cl) ? cl : [])
     setLoading(false)
   }
   useEffect(() => { const e = localStorage.getItem('empresa') || 'aroma'; setEmpresa(e); cargar(e, temporada, true) // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -321,7 +309,7 @@ export default function RegalosPage() {
     setBusy(true)
     try {
       const r = await fetch('/api/regalos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-      const d = await r.json()
+      const d = await r.json().catch(() => ({ error: 'Respuesta inválida del servidor' }))
       if (!r.ok || d.error) { aviso(d.error || 'No se pudo guardar', true); return null }
       return d
     } finally { setBusy(false) }
@@ -332,34 +320,47 @@ export default function RegalosPage() {
     if (Array.isArray(pr)) setProductos(pr)
   }
 
-  async function guardarCliente(c: RegCliente | Omit<RegCliente, 'id' | 'descontado'> & { id?: string }) {
-    const d = await post({ accion: 'guardar_cliente', cliente: c })
+  async function guardarCliente(c: Partial<RegCliente>) {
+    const d = await post({ accion: 'guardar_cliente', cliente: { empresa, temporada, ...c } })
     if (!d) return null
-    // Las marcas de armado se manejan aparte (setArmado): mantener las locales,
-    // que pueden ser más nuevas que las que vuelven en esta respuesta.
+    // Las marcas de armado se manejan aparte (setArmado): mantener las locales.
     const local = regsRef.current.find(x => x.id === d.id)
     if (local) d.armado = local.armado ?? d.armado
-    const nuevos = [...regsRef.current.filter(x => x.id !== d.id), d].sort((a, b) => a.cliente_nombre.localeCompare(b.cliente_nombre))
-    regsRef.current = nuevos
-    setRegs(nuevos)
+    setRegsYa([...regsRef.current.filter(x => x.id !== d.id), d].sort((a, b) => a.cliente_nombre.localeCompare(b.cliente_nombre)))
     refrescarStock()
     return d as RegCliente
   }
 
-  function cambiarCantidad(r0: RegCliente, catId: string, n: number) {
+  function cambiarCantidad(id: string, codigo: string, n: number) {
     return encolar(async () => {
-    const r = regsRef.current.find(x => x.id === r0.id) || r0
-    const existe = r.lineas.some(l => l.categoria_id === catId)
-    const lineas = existe ? r.lineas.map(l => l.categoria_id === catId ? { ...l, cantidad: n } : l) : [...r.lineas, { categoria_id: catId, cantidad: n }]
-    const ok = await guardarCliente({ ...r, lineas })
-    if (ok) { regsRef.current = regsRef.current.map(x => x.id === ok.id ? ok : x); aviso(r.estado === 'borrador' ? 'Guardado (borrador, sin tocar stock)' : 'Guardado y stock ajustado') }
+      const r = regsRef.current.find(x => x.id === id)
+      if (!r) return
+      const ok = await guardarCliente({ ...r, lineas: r.lineas.map(l => l.codigo === codigo ? { ...l, cantidad: n } : l) })
+      if (ok) aviso(r.estado === 'borrador' ? 'Guardado (borrador, sin tocar stock)' : 'Guardado y stock ajustado')
     })
+  }
+
+  // Marca de armado: se ve al instante y se guarda en fila con el mapa más nuevo.
+  function setArmado(id: string, cambios: Record<string, number>) {
+    setRegsYa(regsRef.current.map(x => x.id === id ? { ...x, armado: { ...(x.armado || {}), ...cambios } } : x))
+    encolar(async () => {
+      const r = regsRef.current.find(x => x.id === id)
+      if (!r) return
+      const res = await fetch('/api/regalos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accion: 'guardar_armado', id, armado: r.armado || {} }) }).catch(() => null)
+      if (!res || !res.ok) aviso('No se pudo guardar la marca de armado — revisá la conexión', true)
+    })
+  }
+
+  function abrirDetalle(r: RegCliente) {
+    const copia: RegCliente = JSON.parse(JSON.stringify(r))
+    if (!copia.lineas.length) copia.lineas = [lineaVacia('A')]
+    setEditCli(copia); setRemForm({ estado_pago: '', condicion: '' }); setCerrarSinGuardar(false)
   }
 
   async function agregarCliente(c: Cliente) {
     if (regs.some(r => r.cliente_id === c.id)) { aviso(`${nombreCliente(c)} ya está en la lista`, true); return }
-    const ok = await guardarCliente({ empresa, temporada, cliente_id: c.id, cliente_nombre: nombreCliente(c), lineas: [], estado: 'confirmado', notas: null })
-    if (ok) aviso(`${ok.cliente_nombre} agregado — cargale las cantidades`)
+    const ok = await guardarCliente({ cliente_id: c.id, cliente_nombre: nombreCliente(c), lineas: [], estado: 'confirmado', notas: null })
+    if (ok) abrirDetalle(ok)
   }
 
   async function confirmarBorradores() {
@@ -368,46 +369,25 @@ export default function RegalosPage() {
     aviso(`${bs.length} cliente(s) confirmados — stock descontado`)
   }
 
-  async function guardarCategoria() {
-    if (!editCat) return
-    if (!String(editCat.codigo || '').trim()) { aviso('Poné el código de la categoría (A, B, C…)', true); return }
-    const d = await post({ accion: 'guardar_categoria', categoria: { ...editCat, empresa, temporada } })
-    if (!d) return
-    setEditCat(null)
-    await cargar(empresa, temporada)
-    aviso(editCat.id ? 'Categoría guardada — stock de los clientes ajustado' : 'Categoría creada')
-  }
-
-  async function borrarCategoria(c: Categoria) {
-    const d = await post({ accion: 'borrar_categoria', id: c.id })
-    if (d) { setEditCat(null); setCategorias(prev => prev.filter(x => x.id !== c.id)); aviso(`Categoría ${c.codigo} borrada`) }
-  }
-
-  async function crearABCD() {
-    const CODS = ['A', 'B', 'C', 'D']
-    for (let i = 0; i < CODS.length; i++) {
-      const cod = CODS[i]
-      if (categorias.some(c => c.codigo === cod)) continue
-      await post({ accion: 'guardar_categoria', categoria: { empresa, temporada, codigo: cod, nombre: '', precio: 0, items: [], orden: i } })
-    }
-    await cargar(empresa, temporada)
-    setTab('categorias')
-  }
-
   // ── Cálculos ──
   const faltanteCliente = (r: RegCliente) => {
     if (r.estado === 'borrador') return 0
     let f = 0
-    necesidad(r, cats).forEach((n, pid) => { f += Math.max(0, n * factor(prodPorId.get(pid)?.unidad_medida) - (r.descontado?.[pid] || 0)) })
+    necesidad(r).forEach((n, pid) => { f += Math.max(0, n * factor(prodPorId.get(pid)?.unidad_medida) - (r.descontado?.[pid] || 0)) })
     return f
   }
-  const valorCliente = (r: RegCliente) => r.lineas.reduce((s, l) => s + (Number(l.cantidad) || 0) * Number(l.precio ?? cats.get(l.categoria_id)?.precio ?? 0), 0)
-  const regalosCliente = (r: RegCliente) => r.lineas.reduce((s, l) => s + (Number(l.cantidad) || 0), 0)
+
+  const codigos = useMemo(() => Array.from(new Set(regs.flatMap(r => r.lineas.map(l => l.codigo)))).sort(ordenCod), [regs])
+  const totPorCod = useMemo(() => {
+    const m = new Map<string, number>()
+    for (const r of regs) for (const l of r.lineas) m.set(l.codigo, (m.get(l.codigo) || 0) + (Number(l.cantidad) || 0))
+    return m
+  }, [regs])
 
   const resumen = useMemo(() => {
     const m = new Map<string, { necesario: number; borrador: number; descontado: number }>()
     for (const r of regs) {
-      necesidad(r, cats).forEach((n, pid) => {
+      necesidad(r).forEach((n, pid) => {
         const u = n * factor(prodPorId.get(pid)?.unidad_medida)
         const x = m.get(pid) || { necesario: 0, borrador: 0, descontado: 0 }
         x.necesario += u
@@ -425,13 +405,7 @@ export default function RegalosPage() {
       const stock = p?.stock ?? 0
       return { pid, nombre: p?.nombre || 'Producto borrado', bodega: p?.bodega || '', ...x, pendiente, stock, comprar: Math.max(0, pendiente - stock) }
     }).sort((a, b) => b.comprar - a.comprar || a.nombre.localeCompare(b.nombre))
-  }, [regs, cats, prodPorId])
-
-  const totPorCat = useMemo(() => {
-    const m = new Map<string, number>()
-    for (const r of regs) for (const l of r.lineas) m.set(l.categoria_id, (m.get(l.categoria_id) || 0) + (Number(l.cantidad) || 0))
-    return m
-  }, [regs])
+  }, [regs, prodPorId])
 
   const regsFiltrados = regs.filter(r => r.cliente_nombre.toLowerCase().includes(busca.toLowerCase().trim()))
   const totalRegalos = regs.reduce((s, r) => s + regalosCliente(r), 0)
@@ -439,14 +413,33 @@ export default function RegalosPage() {
   const nBorr = regs.filter(r => r.estado === 'borrador').length
   const aComprar = resumen.filter(r => r.comprar > 0).length
 
+  // Detalle: ¿hay cambios sin guardar?
+  const originalEdit = editCli ? regs.find(x => x.id === editCli.id) : undefined
+  const sucio = !!editCli && !!originalEdit && (
+    canon(originalEdit.lineas) !== canon(editCli.lineas.filter(conDatos)) ||
+    originalEdit.estado !== editCli.estado || (originalEdit.notas || '') !== (editCli.notas || ''))
+  function cerrarDetalle(forzar = false) {
+    if (sucio && !forzar) { setCerrarSinGuardar(true); return }
+    setEditCli(null); setCerrarSinGuardar(false)
+  }
+  async function guardarDetalle() {
+    if (!editCli) return
+    const lineas = editCli.lineas.filter(conDatos)
+    const cods = lineas.map(l => l.codigo.trim().toUpperCase())
+    if (cods.some(c => !c)) { aviso('Hay una categoría sin código (A, B, C…)', true); return }
+    if (new Set(cods).size !== cods.length) { aviso('Hay dos categorías con el mismo código', true); return }
+    const ok = await guardarCliente({ ...editCli, lineas })
+    if (ok) { setEditCli(null); setCerrarSinGuardar(false); aviso(ok.estado === 'borrador' ? 'Guardado como borrador (sin stock)' : 'Guardado y stock ajustado') }
+  }
+
   const TABS: { k: typeof tab; label: string }[] = [
     { k: 'clientes', label: `Clientes (${regs.length})` },
     { k: 'armado', label: 'Armado de cajas' },
-    { k: 'categorias', label: `Categorías (${categorias.length})` },
     { k: 'resumen', label: 'Stock necesario' },
   ]
   const th: React.CSSProperties = { padding: '10px 10px', fontSize: 11, fontWeight: 600, color: T.muted, textTransform: 'uppercase', letterSpacing: 0.4, textAlign: 'left', borderBottom: `1px solid ${T.border}`, whiteSpace: 'nowrap', background: '#FBF8F4' }
   const td: React.CSSProperties = { padding: '9px 10px', fontSize: 13, color: T.text, borderBottom: `1px solid ${T.border}`, verticalAlign: 'middle' }
+  const chipCod: React.CSSProperties = { width: 30, height: 30, borderRadius: 7, background: W.wineBg, border: `1px solid ${W.wineBd}`, color: W.wine, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: 14 }
 
   return (
     <div style={{ padding: '24px 20px 60px', maxWidth: 1280, margin: '0 auto' }}>
@@ -454,7 +447,7 @@ export default function RegalosPage() {
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-end', justifyContent: 'space-between', gap: 12, marginBottom: 18 }}>
         <div>
           <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: T.text }}>Regalos empresariales</h1>
-          <p style={{ margin: '4px 0 0', fontSize: 13, color: T.muted }}>Cajas navideñas por categoría y cliente. Confirmar descuenta el stock del depósito.</p>
+          <p style={{ margin: '4px 0 0', fontSize: 13, color: T.muted }}>Cada cliente arma sus cajas por categoría. Confirmar descuenta el stock del depósito.</p>
         </div>
         <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: T.muted }}>
           Temporada
@@ -467,9 +460,9 @@ export default function RegalosPage() {
       {/* KPIs */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10, marginBottom: 18 }}>
         {[
-          { l: 'Regalos', v: totalRegalos.toLocaleString('es-AR'), s: categorias.map(c => `${c.codigo}: ${totPorCat.get(c.id) || 0}`).join(' · ') || '—' },
-          { l: 'Clientes', v: String(regs.length), s: nBorr ? `${nBorr} en borrador` : 'todos confirmados' },
-          { l: 'Valor estimado', v: fmt(totalValor), s: 'precio de categoría × cantidad' },
+          { l: 'Cajas', v: totalRegalos.toLocaleString('es-AR'), s: codigos.map(c => `${c}: ${totPorCod.get(c) || 0}`).join(' · ') || '—' },
+          { l: 'Clientes', v: String(regs.length), s: nBorr ? `${nBorr} en borrador` : regs.length ? 'todos confirmados' : '—' },
+          { l: 'Valor estimado', v: fmt(totalValor), s: 'precio por caja × cajas' },
           { l: 'Productos a comprar', v: String(aComprar), s: aComprar ? 'no alcanza el stock' : 'el stock alcanza', alerta: aComprar > 0 },
         ].map(k => (
           <div key={k.l} style={{ background: T.surface, border: `1px solid ${k.alerta ? T.redBd : T.border}`, borderRadius: 10, padding: '12px 14px' }}>
@@ -493,116 +486,93 @@ export default function RegalosPage() {
       {loading ? <div style={{ padding: 40, textAlign: 'center', color: T.muted }}>Cargando…</div> : <>
 
       {/* ── CLIENTES ── */}
-      {tab === 'clientes' && (categorias.length === 0 ? (
-        <div style={{ background: T.surface, border: `1px dashed ${T.border2}`, borderRadius: 10, padding: 32, textAlign: 'center' }}>
-          <div style={{ fontSize: 15, fontWeight: 600, color: T.text }}>Primero definí las categorías de regalo</div>
-          <p style={{ fontSize: 13, color: T.muted, margin: '6px 0 16px' }}>Cada categoría es una caja tipo con sus vinos. Después le asignás a cada cliente cuántas de cada una.</p>
-          <button onClick={crearABCD} disabled={busy} style={btn('accent', W.wine)}>Crear categorías A, B, C y D</button>
-        </div>
-      ) : <>
+      {tab === 'clientes' && <>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 12, alignItems: 'center' }}>
           <div style={{ flex: '1 1 260px', maxWidth: 360 }}>
             <Buscador opciones={clientes.filter(c => !regs.some(r => r.cliente_id === c.id))} texto={nombreCliente} placeholder="+ Agregar cliente…" limpiarAlElegir onPick={agregarCliente} />
           </div>
-          <input style={{ ...INP, flex: '1 1 200px', maxWidth: 260 }} placeholder="Filtrar lista…" aria-label="Filtrar clientes" value={busca} onChange={e => setBusca(e.target.value)} />
+          {regs.length > 0 && <input style={{ ...INP, flex: '1 1 200px', maxWidth: 260 }} placeholder="Filtrar lista…" aria-label="Filtrar clientes" value={busca} onChange={e => setBusca(e.target.value)} />}
           <div style={{ flex: 1 }} />
           {nBorr > 0 && <button onClick={confirmarBorradores} disabled={busy} style={btn('default', W.wine)}>Confirmar {nBorr} borrador(es)</button>}
         </div>
 
-        <div style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 10, overflowX: 'auto' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 640 + categorias.length * 80 }}>
-            <thead>
-              <tr>
-                <th style={th}>Cliente</th>
-                {categorias.map(c => <th key={c.id} style={{ ...th, textAlign: 'center' }} title={c.nombre || ''}>Cat {c.codigo}</th>)}
-                <th style={{ ...th, textAlign: 'right' }}>Regalos</th>
-                <th style={{ ...th, textAlign: 'right' }}>Valor</th>
-                <th style={th}>Estado</th>
-                <th style={th}></th>
-              </tr>
-            </thead>
-            <tbody>
-              {regsFiltrados.length === 0 && <tr><td colSpan={categorias.length + 5} style={{ ...td, textAlign: 'center', color: T.dim, padding: 28 }}>{regs.length ? 'Ningún cliente coincide con el filtro.' : 'Todavía no hay clientes. Agregalos con el buscador de arriba.'}</td></tr>}
-              {regsFiltrados.map(r => {
-                const falt = faltanteCliente(r)
-                const e = ESTADOS[r.estado]
-                return (
-                  <tr key={r.id}>
-                    <td style={td}>
-                      <div style={{ fontWeight: 500 }}>{r.cliente_nombre}</div>
-                      {falt > 0 && <div style={{ fontSize: 11, color: T.red, marginTop: 2 }}>Faltan {falt} u. de stock</div>}
-                      {remitoDe(r) && <div style={{ fontSize: 11, color: T.blue, marginTop: 2, fontWeight: 600 }}>Remito {remitoDe(r)!.numero}</div>}
-                      {(() => { const pr = progresoArmado(r, tareasCliente(r, cats, prodPorId)); return pr.total > 0 && pr.hecho > 0 ? <div style={{ fontSize: 11, color: pr.pct === 100 ? T.green : T.muted, marginTop: 2 }}>{pr.pct === 100 ? 'Cajas armadas ✓' : `Armado ${pr.pct}%`}</div> : null })()}
-                      {r.notas && <div style={{ fontSize: 11, color: T.dim, marginTop: 2 }}>{r.notas}</div>}
-                    </td>
-                    {categorias.map(c => {
-                      const l = r.lineas.find(x => x.categoria_id === c.id)
-                      return <td key={c.id} style={{ ...td, textAlign: 'center' }}><CeldaCantidad valor={l?.cantidad || 0} personalizada={!!(l?.items && l.items.length)} onGuardar={n => cambiarCantidad(r, c.id, n)} /></td>
-                    })}
-                    <td style={{ ...td, textAlign: 'right', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{regalosCliente(r)}</td>
-                    <td style={{ ...td, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{fmt(valorCliente(r))}</td>
-                    <td style={td}><span style={{ display: 'inline-block', padding: '2px 8px', borderRadius: 4, fontSize: 11, fontWeight: 600, background: e.bg, border: `1px solid ${e.bd}`, color: e.color }}>{e.label}</span></td>
-                    <td style={{ ...td, whiteSpace: 'nowrap', textAlign: 'right' }}>
-                      <button onClick={() => { setEditCli(JSON.parse(JSON.stringify(r))); setRemForm({ estado_pago: '', condicion: '' }) }} style={btn('default', W.wine, { padding: '6px 12px' })}>Detalle</button>
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-            {regs.length > 0 && (
+        {regs.length === 0 ? (
+          <div style={{ background: T.surface, border: `1px dashed ${T.border2}`, borderRadius: 10, padding: 32, textAlign: 'center' }}>
+            <div style={{ fontSize: 15, fontWeight: 600, color: T.text }}>Agregá el primer cliente</div>
+            <p style={{ fontSize: 13, color: T.muted, margin: '6px 0 0' }}>Buscalo arriba. Se abre su ficha para armar sus categorías (Cat A, B, C…): cuántas cajas, precio y qué vinos lleva cada una.</p>
+          </div>
+        ) : (
+          <div style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 10, overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 640 + codigos.length * 80 }}>
+              <thead>
+                <tr>
+                  <th style={th}>Cliente</th>
+                  {codigos.map(c => <th key={c} style={{ ...th, textAlign: 'center' }}>Cat {c}</th>)}
+                  <th style={{ ...th, textAlign: 'right' }}>Cajas</th>
+                  <th style={{ ...th, textAlign: 'right' }}>Valor</th>
+                  <th style={th}>Estado</th>
+                  <th style={th}></th>
+                </tr>
+              </thead>
+              <tbody>
+                {regsFiltrados.length === 0 && <tr><td colSpan={codigos.length + 5} style={{ ...td, textAlign: 'center', color: T.dim, padding: 28 }}>Ningún cliente coincide con el filtro.</td></tr>}
+                {regsFiltrados.map(r => {
+                  const falt = faltanteCliente(r)
+                  const e = ESTADOS[r.estado]
+                  const rem = remitoDe(r)
+                  const pr = progresoArmado(r, tareasCliente(r, prodPorId))
+                  const sinVinos = r.lineas.filter(l => l.cantidad > 0 && !l.items.length).map(l => l.codigo)
+                  return (
+                    <tr key={r.id}>
+                      <td style={td}>
+                        <div style={{ fontWeight: 500 }}>{r.cliente_nombre}</div>
+                        {!r.lineas.length && <div style={{ fontSize: 11, color: T.amber, marginTop: 2 }}>Sin categorías — abrí Detalle para armarlas</div>}
+                        {sinVinos.length > 0 && <div style={{ fontSize: 11, color: T.amber, marginTop: 2 }}>Cat {sinVinos.join(', ')} sin vinos cargados</div>}
+                        {falt > 0 && <div style={{ fontSize: 11, color: T.red, marginTop: 2 }}>Faltan {falt} u. de stock</div>}
+                        {rem && <div style={{ fontSize: 11, color: T.blue, marginTop: 2, fontWeight: 600 }}>Remito {rem.numero}</div>}
+                        {pr.total > 0 && pr.hecho > 0 && <div style={{ fontSize: 11, color: pr.pct === 100 ? T.green : T.muted, marginTop: 2 }}>{pr.pct === 100 ? 'Cajas armadas ✓' : `Armado ${pr.pct}%`}</div>}
+                        {r.notas && <div style={{ fontSize: 11, color: T.dim, marginTop: 2 }}>{r.notas}</div>}
+                      </td>
+                      {codigos.map(c => {
+                        const l = r.lineas.find(x => x.codigo === c)
+                        return <td key={c} style={{ ...td, textAlign: 'center' }}>
+                          {l ? <CeldaCantidad valor={l.cantidad || 0} titulo={`Cajas Cat ${c}${l.nombre ? ' (' + l.nombre + ')' : ''} de ${r.cliente_nombre}`} onGuardar={n => cambiarCantidad(r.id, c, n)} />
+                            : <span style={{ color: T.border2 }} title="Este cliente no tiene esta categoría">—</span>}
+                        </td>
+                      })}
+                      <td style={{ ...td, textAlign: 'right', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{regalosCliente(r)}</td>
+                      <td style={{ ...td, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{fmt(valorCliente(r))}</td>
+                      <td style={td}><span style={{ display: 'inline-block', padding: '2px 8px', borderRadius: 4, fontSize: 11, fontWeight: 600, background: e.bg, border: `1px solid ${e.bd}`, color: e.color }}>{e.label}</span></td>
+                      <td style={{ ...td, whiteSpace: 'nowrap', textAlign: 'right' }}>
+                        <button onClick={() => abrirDetalle(r)} style={btn('default', W.wine, { padding: '6px 12px' })}>Detalle</button>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
               <tfoot>
                 <tr>
                   <td style={{ ...td, fontWeight: 600, borderBottom: 'none' }}>Total</td>
-                  {categorias.map(c => <td key={c.id} style={{ ...td, textAlign: 'center', fontWeight: 700, borderBottom: 'none' }}>{totPorCat.get(c.id) || 0}</td>)}
+                  {codigos.map(c => <td key={c} style={{ ...td, textAlign: 'center', fontWeight: 700, borderBottom: 'none' }}>{totPorCod.get(c) || 0}</td>)}
                   <td style={{ ...td, textAlign: 'right', fontWeight: 700, borderBottom: 'none' }}>{totalRegalos}</td>
                   <td style={{ ...td, textAlign: 'right', fontWeight: 700, borderBottom: 'none' }}>{fmt(totalValor)}</td>
                   <td colSpan={2} style={{ ...td, borderBottom: 'none' }} />
                 </tr>
               </tfoot>
-            )}
-          </table>
-        </div>
-        <p style={{ fontSize: 12, color: T.dim, marginTop: 8 }}>Las cantidades se guardan al salir del casillero. Las marcadas en dorado (✎) usan una composición propia del cliente — se edita desde <b>Detalle</b>.</p>
-      </>)}
-
-      {/* ── CATEGORÍAS ── */}
-      {tab === 'categorias' && <>
-        <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-          <button onClick={() => setEditCat({ codigo: '', nombre: '', precio: 0, items: [], orden: categorias.length })} style={btn('accent', W.wine)}>+ Nueva categoría</button>
-          {categorias.length === 0 && <button onClick={crearABCD} disabled={busy} style={btn('default', W.wine)}>Crear A, B, C y D</button>}
-        </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 12 }}>
-          {categorias.map(c => {
-            const costo = c.items.reduce((s, it) => s + it.cantidad * (prodPorId.get(it.producto_id)?.precio_venta || 0), 0)
-            return (
-              <button key={c.id} onClick={() => setEditCat(JSON.parse(JSON.stringify(c)))}
-                style={{ textAlign: 'left', background: T.surface, border: `1px solid ${T.border}`, borderRadius: 10, padding: 16, cursor: 'pointer', fontFamily: 'inherit', display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <span style={{ width: 34, height: 34, borderRadius: 8, background: W.wineBg, border: `1px solid ${W.wineBd}`, color: W.wine, fontWeight: 700, fontSize: 16, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{c.codigo}</span>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 600, color: T.text, fontSize: 14 }}>{c.nombre || `Categoría ${c.codigo}`}</div>
-                    <div style={{ fontSize: 12, color: T.muted }}>{c.precio ? fmt(Number(c.precio)) : 'Sin precio'} · {totPorCat.get(c.id) || 0} regalos asignados</div>
-                  </div>
-                </div>
-                <div style={{ borderTop: `1px solid ${T.border}`, paddingTop: 8 }}>
-                  {c.items.length === 0 ? <div style={{ fontSize: 12, color: T.red }}>Sin productos — tocá para armarla</div> :
-                    c.items.map(it => <div key={it.producto_id} style={{ fontSize: 13, color: T.text, padding: '2px 0' }}><b style={{ fontVariantNumeric: 'tabular-nums' }}>{it.cantidad}×</b> {prodPorId.get(it.producto_id)?.nombre || it.nombre}</div>)}
-                </div>
-                {costo > 0 && <div style={{ fontSize: 11, color: T.dim }}>Suma a precio de lista: {fmt(costo)}</div>}
-              </button>
-            )
-          })}
-        </div>
+            </table>
+          </div>
+        )}
+        {regs.length > 0 && <p style={{ fontSize: 12, color: T.dim, marginTop: 8 }}>Cada cliente tiene sus propias categorías: la Cat A de uno no es la misma caja que la Cat A de otro. Las cantidades se guardan al salir del casillero; los vinos y precios de cada caja se editan desde <b>Detalle</b>.</p>}
       </>}
 
       {/* ── ARMADO DE CAJAS (checklist) ── */}
       {tab === 'armado' && (() => {
         const lista = regs
-          .map(r => { const g = tareasCliente(r, cats, prodPorId); return { r, g, pr: progresoArmado(r, g) } })
+          .map(r => { const g = tareasCliente(r, prodPorId); return { r, g, pr: progresoArmado(r, g) } })
           .filter(x => x.pr.total > 0)
           .filter(x => filtroArmado === 'todos' || x.pr.pct < 100 || x.r.id === abierto)
           .filter(x => x.r.cliente_nombre.toLowerCase().includes(busca.toLowerCase().trim()))
-        const todos = regs.map(r => progresoArmado(r, tareasCliente(r, cats, prodPorId))).filter(p => p.total > 0)
+        const todos = regs.map(r => progresoArmado(r, tareasCliente(r, prodPorId))).filter(p => p.total > 0)
         const listos = todos.filter(p => p.pct === 100).length
         return <>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 12, alignItems: 'center' }}>
@@ -617,7 +587,7 @@ export default function RegalosPage() {
             </div>
             <div style={{ fontSize: 13, color: T.muted }}><b style={{ color: T.text }}>{listos}</b> de {todos.length} clientes con las cajas armadas</div>
           </div>
-          {lista.length === 0 && <div style={{ background: T.surface, border: `1px dashed ${T.border2}`, borderRadius: 10, padding: 28, textAlign: 'center', color: T.muted, fontSize: 14 }}>{todos.length === 0 ? 'Todavía no hay regalos asignados para armar.' : filtroArmado === 'pendientes' ? 'Todas las cajas están armadas.' : 'Ningún cliente coincide.'}</div>}
+          {lista.length === 0 && <div style={{ background: T.surface, border: `1px dashed ${T.border2}`, borderRadius: 10, padding: 28, textAlign: 'center', color: T.muted, fontSize: 14 }}>{todos.length === 0 ? 'Todavía no hay cajas con vinos cargados para armar.' : filtroArmado === 'pendientes' ? 'Todas las cajas están armadas.' : 'Ningún cliente coincide.'}</div>}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {lista.map(({ r, g, pr }) => {
               const open = abierto === r.id
@@ -628,7 +598,7 @@ export default function RegalosPage() {
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span style={{ fontSize: 15, fontWeight: 600, color: T.text }}>{r.cliente_nombre}</span>
-                        <span style={{ fontSize: 12, color: T.muted }}>{g.map(x => `${x.cajas}× Cat ${x.cat?.codigo || '?'}`).join(' · ')}</span>
+                        <span style={{ fontSize: 12, color: T.muted }}>{g.map(x => `${x.cajas}× Cat ${x.codigo}`).join(' · ')}</span>
                         {r.estado === 'borrador' && <span style={{ fontSize: 11, fontWeight: 600, color: T.amber }}>· borrador</span>}
                         {r.estado === 'entregado' && <span style={{ fontSize: 11, fontWeight: 600, color: T.green }}>· entregado</span>}
                       </div>
@@ -645,18 +615,18 @@ export default function RegalosPage() {
                       {g.map(grp => {
                         const prg = progresoArmado(r, [grp])
                         return (
-                          <div key={grp.catId} style={{ marginTop: 14 }}>
+                          <div key={grp.codigo} style={{ marginTop: 14 }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 4 }}>
-                              <span style={{ width: 30, height: 30, borderRadius: 7, background: W.wineBg, border: `1px solid ${W.wineBd}`, color: W.wine, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{grp.cat?.codigo || '?'}</span>
+                              <span style={chipCod}>{grp.codigo}</span>
                               <div style={{ flex: 1, minWidth: 0 }}>
-                                <div style={{ fontSize: 14, fontWeight: 600 }}>{grp.cajas} {grp.cajas === 1 ? 'caja' : 'cajas'}{grp.cat?.nombre ? ` · ${grp.cat.nombre}` : ''}</div>
-                                <div style={{ fontSize: 12, color: grp.propia ? T.gold : T.muted }}>{grp.propia ? 'Composición propia de este cliente' : 'Composición estándar'} · {prg.hecho}/{prg.total}</div>
+                                <div style={{ fontSize: 14, fontWeight: 600 }}>{grp.cajas} {grp.cajas === 1 ? 'caja' : 'cajas'}{grp.nombre ? ` · ${grp.nombre}` : ''}</div>
+                                <div style={{ fontSize: 12, color: T.muted }}>{prg.hecho}/{prg.total} botellas puestas</div>
                               </div>
                               {prg.pct < 100
-                                ? <button onClick={() => setArmado(r.id, Object.fromEntries(grp.tareas.map(t => [t.key, t.total])))} style={btn('green', W.wine, { padding: '6px 12px', fontSize: 12 })}>Todo puesto</button>
+                                ? <button onClick={() => setArmado(r.id, Object.fromEntries(grp.tareas.map(t => [t.key, t.total])))} disabled={!grp.tareas.length} style={btn('green', W.wine, { padding: '6px 12px', fontSize: 12 })}>Todo puesto</button>
                                 : <button onClick={() => setArmado(r.id, Object.fromEntries(grp.tareas.map(t => [t.key, 0])))} style={btn('ghost', W.wine, { padding: '6px 12px', fontSize: 12 })}>Desmarcar</button>}
                             </div>
-                            {grp.tareas.length === 0 && <div style={{ fontSize: 13, color: T.red, padding: '6px 0' }}>Esta categoría no tiene productos cargados.</div>}
+                            {grp.tareas.length === 0 && <div style={{ fontSize: 13, color: T.red, padding: '6px 0' }}>Esta categoría no tiene vinos cargados.</div>}
                             {grp.tareas.map(t => <FilaArmado key={t.key} t={t} puestas={r.armado?.[t.key] || 0} wine={W.wine} onSet={n => setArmado(r.id, { [t.key]: n })} />)}
                           </div>
                         )
@@ -677,7 +647,7 @@ export default function RegalosPage() {
         </>
       })()}
 
-      {/* ── RESUMEN DE STOCK ── */}
+      {/* ── STOCK NECESARIO ── */}
       {tab === 'resumen' && (
         <div style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 10, overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 720 }}>
@@ -692,7 +662,7 @@ export default function RegalosPage() {
               </tr>
             </thead>
             <tbody>
-              {resumen.length === 0 && <tr><td colSpan={6} style={{ ...td, textAlign: 'center', color: T.dim, padding: 28 }}>Todavía no hay regalos asignados.</td></tr>}
+              {resumen.length === 0 && <tr><td colSpan={6} style={{ ...td, textAlign: 'center', color: T.dim, padding: 28 }}>Todavía no hay cajas con vinos cargados.</td></tr>}
               {resumen.map(x => (
                 <tr key={x.pid}>
                   <td style={td}><div style={{ fontWeight: 500 }}>{x.nombre}</div><div style={{ fontSize: 11, color: T.dim }}>{x.bodega}</div></td>
@@ -709,34 +679,19 @@ export default function RegalosPage() {
       )}
       </>}
 
-      {/* ── Modal categoría ── */}
-      {editCat && (
-        <Modal titulo={editCat.id ? `Categoría ${editCat.codigo}` : 'Nueva categoría'} onClose={() => setEditCat(null)}
-          pie={<>
-            {editCat.id && <button onClick={() => borrarCategoria(editCat as Categoria)} disabled={busy} style={btn('danger', W.wine, { marginRight: 'auto' })}>Borrar</button>}
-            <button onClick={() => setEditCat(null)} style={btn('default', W.wine)}>Cancelar</button>
-            <button onClick={guardarCategoria} disabled={busy} style={btn('accent', W.wine)}>{busy ? 'Guardando…' : 'Guardar'}</button>
-          </>}>
-          <div style={{ display: 'grid', gridTemplateColumns: '90px 1fr 140px', gap: 10, marginBottom: 16 }}>
-            <div><label style={LBL} htmlFor="cat-cod">Código</label><input id="cat-cod" style={INP} value={editCat.codigo || ''} maxLength={4} onChange={e => setEditCat({ ...editCat, codigo: e.target.value.toUpperCase() })} /></div>
-            <div><label style={LBL} htmlFor="cat-nom">Nombre</label><input id="cat-nom" style={INP} placeholder="ej. Caja Premium" value={editCat.nombre || ''} onChange={e => setEditCat({ ...editCat, nombre: e.target.value })} /></div>
-            <div><label style={LBL} htmlFor="cat-pre">Precio</label><input id="cat-pre" type="number" min={0} inputMode="decimal" style={INP} value={editCat.precio ?? ''} onChange={e => setEditCat({ ...editCat, precio: Number(e.target.value) })} /></div>
-          </div>
-          <label style={LBL}>Composición estándar (por regalo)</label>
-          <EditorItems items={editCat.items || []} onChange={items => setEditCat({ ...editCat, items })} productos={productos} wine={W.wine} />
-          {editCat.id && <p style={{ fontSize: 12, color: T.muted, marginTop: 14 }}>Al guardar, se ajusta el stock de los clientes confirmados que usan esta composición estándar (los que tienen composición propia no cambian).</p>}
-        </Modal>
-      )}
-
-      {/* ── Modal detalle cliente ── */}
+      {/* ── Detalle del cliente: sus categorías ── */}
       {editCli && (
-        <Modal ancho={680} titulo={editCli.cliente_nombre} onClose={() => setEditCli(null)}
-          pie={<>
+        <Modal ancho={780} titulo={editCli.cliente_nombre} onClose={() => cerrarDetalle()}
+          pie={cerrarSinGuardar ? <>
+            <span style={{ fontSize: 13, color: T.amber, marginRight: 'auto' }}>Tenés cambios sin guardar.</span>
+            <button onClick={() => cerrarDetalle(true)} style={btn('default', W.wine)}>Cerrar sin guardar</button>
+            <button onClick={guardarDetalle} disabled={busy} style={btn('accent', W.wine)}>{busy ? 'Guardando…' : 'Guardar'}</button>
+          </> : <>
             <button onClick={() => setBorrarCli(editCli)} disabled={busy} style={btn('danger', W.wine, { marginRight: 'auto' })}>Quitar cliente</button>
-            <button onClick={() => setEditCli(null)} style={btn('default', W.wine)}>Cancelar</button>
-            <button disabled={busy} style={btn('accent', W.wine)} onClick={async () => { const ok = await guardarCliente(editCli); if (ok) { setEditCli(null); aviso(ok.estado === 'borrador' ? 'Guardado como borrador (sin stock)' : 'Guardado y stock ajustado') } }}>{busy ? 'Guardando…' : 'Guardar'}</button>
+            <button onClick={() => cerrarDetalle()} style={btn('default', W.wine)}>Cancelar</button>
+            <button disabled={busy} style={btn('accent', W.wine)} onClick={guardarDetalle}>{busy ? 'Guardando…' : 'Guardar'}</button>
           </>}>
-          <div style={{ display: 'grid', gridTemplateColumns: '200px 1fr', gap: 10, marginBottom: 18 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(180px, 220px) 1fr', gap: 10, marginBottom: 18 }}>
             <div>
               <label style={LBL} htmlFor="cli-est">Estado</label>
               <select id="cli-est" style={INP} value={editCli.estado} onChange={e => setEditCli({ ...editCli, estado: e.target.value as RegCliente['estado'] })}>
@@ -748,44 +703,72 @@ export default function RegalosPage() {
             <div><label style={LBL} htmlFor="cli-not">Notas</label><input id="cli-not" style={INP} placeholder="Entrega, tarjeta, dirección…" value={editCli.notas || ''} onChange={e => setEditCli({ ...editCli, notas: e.target.value })} /></div>
           </div>
 
-          {categorias.map(c => {
-            const l = editCli.lineas.find(x => x.categoria_id === c.id) || { categoria_id: c.id, cantidad: 0 }
-            const propia = !!(l.items && l.items.length)
-            const setLinea = (nl: Linea) => setEditCli({ ...editCli, lineas: [...editCli.lineas.filter(x => x.categoria_id !== c.id), nl] })
+          <div style={{ display: 'flex', alignItems: 'flex-end', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
+            <div style={{ flex: 1, minWidth: 200 }}>
+              <div style={{ fontSize: 15, fontWeight: 600, color: T.text }}>Categorías de este cliente</div>
+              <div style={{ fontSize: 12, color: T.muted }}>Cada una es una caja: cuántas lleva, a qué precio y qué vinos van adentro.</div>
+            </div>
+            {regs.filter(x => x.id !== editCli.id && x.lineas.length).length > 0 && (
+              <div style={{ width: 260 }}>
+                <Buscador opciones={regs.filter(x => x.id !== editCli.id && x.lineas.length)} texto={x => x.cliente_nombre} sub={x => x.lineas.map(l => `Cat ${l.codigo}`).join(', ')} placeholder="Copiar cajas de otro cliente…" limpiarAlElegir
+                  onPick={x => {
+                    const propias = editCli.lineas.filter(conDatos)
+                    const nuevas = x.lineas.filter(l => !propias.some(p => p.codigo === l.codigo)).map(l => ({ ...JSON.parse(JSON.stringify(l)), cantidad: 0 }))
+                    const pisadas = x.lineas.filter(l => propias.some(p => p.codigo === l.codigo)).map(l => l.codigo)
+                    setEditCli({ ...editCli, lineas: [...propias, ...nuevas].sort((a, b) => ordenCod(a.codigo, b.codigo)) })
+                    aviso(nuevas.length ? `Copiadas ${nuevas.length} categoría(s) de ${x.cliente_nombre} — poné cuántas cajas${pisadas.length ? ` (Cat ${pisadas.join(', ')} ya existían y no se tocaron)` : ''}` : `${x.cliente_nombre} no tiene categorías nuevas para copiar`, !nuevas.length)
+                  }} />
+              </div>
+            )}
+          </div>
+
+          {editCli.lineas.map((l, i) => {
+            const setL = (nl: Linea) => setEditCli({ ...editCli, lineas: editCli.lineas.map((x, j) => j === i ? nl : x) })
+            const porCaja = l.items.reduce((s, it) => s + (Number(it.cantidad) || 0), 0)
+            const lista = l.items.reduce((s, it) => s + (Number(it.cantidad) || 0) * (prodPorId.get(it.producto_id)?.precio_venta || 0), 0)
+            const dup = !!l.codigo && editCli.lineas.filter(x => x.codigo === l.codigo).length > 1
             return (
-              <div key={c.id} style={{ border: `1px solid ${propia ? T.goldBd : T.border}`, background: propia ? T.goldBg : T.surface, borderRadius: 10, padding: 12, marginBottom: 10 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                  <span style={{ width: 30, height: 30, borderRadius: 7, background: W.wineBg, border: `1px solid ${W.wineBd}`, color: W.wine, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{c.codigo}</span>
-                  <div style={{ flex: 1, minWidth: 140 }}>
-                    <div style={{ fontWeight: 600, fontSize: 14 }}>{c.nombre || `Categoría ${c.codigo}`}</div>
-                    <div style={{ fontSize: 12, color: T.muted }}>{propia ? 'Composición propia de este cliente' : 'Composición estándar'}</div>
-                  </div>
-                  <label style={{ fontSize: 12, color: T.muted, display: 'flex', alignItems: 'center', gap: 6 }}>Cantidad
-                    <input type="number" min={0} inputMode="numeric" value={l.cantidad || ''} placeholder="0" onChange={e => setLinea({ ...l, cantidad: Math.max(0, parseInt(e.target.value) || 0) })} style={{ ...INP, width: 70, textAlign: 'center', padding: '7px 4px' }} />
-                  </label>
-                  {propia
-                    ? <button onClick={() => setLinea({ ...l, items: null, precio: null })} style={btn('default', W.wine, { padding: '6px 10px', fontSize: 12 })}>Volver a la estándar</button>
-                    : <button onClick={() => setLinea({ ...l, items: JSON.parse(JSON.stringify(c.items)) })} style={btn('default', W.wine, { padding: '6px 10px', fontSize: 12 })}>Personalizar</button>}
+              <div key={i} style={{ border: `1px solid ${dup ? T.redBd : T.border}`, borderRadius: 10, padding: 12, marginBottom: 10, background: '#FDFBF8' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '64px minmax(140px, 1fr) 92px 130px auto', gap: 8, alignItems: 'end' }}>
+                  <div><label style={LBL} htmlFor={`cod-${i}`}>Cat</label>
+                    <input id={`cod-${i}`} style={{ ...INP, textAlign: 'center', fontWeight: 700, color: W.wine, padding: '9px 4px', borderColor: dup ? T.red : T.border }} maxLength={4} value={l.codigo}
+                      onChange={e => setL({ ...l, codigo: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') })} /></div>
+                  <div><label style={LBL} htmlFor={`nom-${i}`}>Nombre de la caja</label>
+                    <input id={`nom-${i}`} style={INP} placeholder="ej. Caja Premium" value={l.nombre || ''} onChange={e => setL({ ...l, nombre: e.target.value })} /></div>
+                  <div><label style={LBL} htmlFor={`can-${i}`}>Cajas</label>
+                    <input id={`can-${i}`} type="number" min={0} inputMode="numeric" style={{ ...INP, textAlign: 'center', fontWeight: 600 }} placeholder="0" value={l.cantidad || ''} onChange={e => setL({ ...l, cantidad: Math.max(0, parseInt(e.target.value) || 0) })} /></div>
+                  <div><label style={LBL} htmlFor={`pre-${i}`}>Precio por caja</label>
+                    <input id={`pre-${i}`} type="number" min={0} inputMode="decimal" style={INP} placeholder="$" value={l.precio ?? ''} onChange={e => setL({ ...l, precio: e.target.value === '' ? null : Number(e.target.value) })} /></div>
+                  <button type="button" aria-label={`Quitar categoría ${l.codigo}`} onClick={() => setEditCli({ ...editCli, lineas: editCli.lineas.filter((_, j) => j !== i) })}
+                    style={btn('ghost', W.wine, { color: T.red, padding: '8px 10px' })}>Quitar</button>
                 </div>
-                {propia ? (
-                  <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px solid ${T.goldBd}` }}>
-                    <EditorItems items={l.items || []} onChange={items => setLinea({ ...l, items })} productos={productos} wine={W.wine} />
-                    <label style={{ ...LBL, marginTop: 12 }} htmlFor={`pre-${c.id}`}>Precio para este cliente (vacío = {c.precio ? fmt(Number(c.precio)) : 'el de la categoría'})</label>
-                    <input id={`pre-${c.id}`} type="number" min={0} inputMode="decimal" style={{ ...INP, maxWidth: 180 }} value={l.precio ?? ''} onChange={e => setLinea({ ...l, precio: e.target.value === '' ? null : Number(e.target.value) })} />
+                {dup && <div style={{ fontSize: 12, color: T.red, marginTop: 6 }}>Ya hay otra Cat {l.codigo} en este cliente.</div>}
+                <div style={{ marginTop: 10 }}>
+                  <EditorItems items={l.items} onChange={items => setL({ ...l, items })} productos={productos} wine={W.wine} />
+                </div>
+                {(porCaja > 0 || l.cantidad > 0) && (
+                  <div style={{ fontSize: 12, color: T.muted, marginTop: 8, display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+                    <span>{porCaja} botellas por caja</span>
+                    {l.cantidad > 0 && <span>{porCaja * l.cantidad} botellas en total</span>}
+                    {l.cantidad > 0 && l.precio ? <span>Subtotal {fmt(l.cantidad * Number(l.precio))}</span> : null}
+                    {lista > 0 && <span style={{ color: T.dim }}>Vinos a precio de lista: {fmt(lista)} por caja</span>}
                   </div>
-                ) : c.items.length > 0 && (
-                  <div style={{ marginTop: 8, fontSize: 12, color: T.muted }}>{c.items.map(it => `${it.cantidad}× ${prodPorId.get(it.producto_id)?.nombre || it.nombre}`).join(' · ')}</div>
                 )}
               </div>
             )
           })}
+          <button type="button" onClick={() => setEditCli({ ...editCli, lineas: [...editCli.lineas, lineaVacia(proximoCodigo(editCli.lineas))] })}
+            style={btn('default', W.wine, { width: '100%', borderStyle: 'dashed', padding: '10px 14px', color: W.wine, fontWeight: 600 })}>
+            + Agregar categoría {proximoCodigo(editCli.lineas) ? `(Cat ${proximoCodigo(editCli.lineas)})` : ''}
+          </button>
+          <div style={{ fontSize: 13, color: T.text, marginTop: 10, textAlign: 'right' }}>
+            <b>{regalosCliente(editCli)}</b> cajas · <b>{fmt(valorCliente(editCli))}</b>
+          </div>
 
           {/* Remito en Ventas (no mueve stock: ya lo tomó Regalos) */}
           {(() => {
             const rem = remitoDe(editCli)
-            const original = regs.find(x => x.id === editCli.id)
-            const cambio = !!rem && JSON.stringify(original?.lineas) !== JSON.stringify(editCli.lineas)
-            const box: React.CSSProperties = { marginTop: 14, border: `1px solid ${rem ? T.blueBd : T.border}`, background: rem ? T.blueBg : '#FBF8F4', borderRadius: 10, padding: 12 }
+            const box: React.CSSProperties = { marginTop: 16, border: `1px solid ${rem ? T.blueBd : T.border}`, background: rem ? T.blueBg : '#FBF8F4', borderRadius: 10, padding: 12 }
             if (rem) return (
               <div style={box}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -796,16 +779,14 @@ export default function RegalosPage() {
                   <a href={`/ventas?buscar=${encodeURIComponent(rem.numero)}`} target="_blank" rel="noreferrer" style={{ ...btn('default', W.wine, { padding: '6px 12px', fontSize: 12 }), textDecoration: 'none' }}>Ver / imprimir</a>
                   {!rem.facturado && <a href={`/ventas?facturar=${rem.id}`} target="_blank" rel="noreferrer" style={{ ...btn('default', W.wine, { padding: '6px 12px', fontSize: 12 }), textDecoration: 'none' }}>Facturar</a>}
                 </div>
-                {cambio && <div style={{ fontSize: 12, color: T.amber, marginTop: 8 }}>Cambiaste cantidades o cajas: el remito no se actualiza solo. Anulalo en Ventas y generá uno nuevo.</div>}
+                {sucio && <div style={{ fontSize: 12, color: T.amber, marginTop: 8 }}>Estás cambiando el cliente: el remito no se actualiza solo. Si cambian cajas o precios, anulalo en Ventas y generá uno nuevo.</div>}
               </div>
             )
-            const total = editCli.lineas.reduce((acc, l) => acc + (Number(l.cantidad) || 0) * Number(l.precio ?? cats.get(l.categoria_id)?.precio ?? 0), 0)
-            const guardado = !!original && JSON.stringify(original.lineas) === JSON.stringify(editCli.lineas) && original.estado === editCli.estado
-            const listo = guardado && editCli.estado !== 'borrador' && !!remForm.estado_pago && (remForm.estado_pago === 'cuenta_corriente' || !!remForm.condicion)
+            const listo = !sucio && editCli.estado !== 'borrador' && regalosCliente(editCli) > 0 && !!remForm.estado_pago && (remForm.estado_pago === 'cuenta_corriente' || !!remForm.condicion)
             return (
               <div style={box}>
                 <div style={{ fontSize: 14, fontWeight: 600, color: T.text }}>Remito</div>
-                <div style={{ fontSize: 12, color: T.muted, margin: '2px 0 10px' }}>Se crea en Ventas con una línea por caja ({fmt(total)} en total) y su contenido detallado. <b>No vuelve a descontar stock.</b></div>
+                <div style={{ fontSize: 12, color: T.muted, margin: '2px 0 10px' }}>Se crea en Ventas con una línea por caja ({fmt(valorCliente(editCli))} en total) y su contenido detallado. <b>No vuelve a descontar stock.</b></div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
                   <div>
                     <label style={LBL} htmlFor="rem-ep">Estado de pago</label>
@@ -831,9 +812,7 @@ export default function RegalosPage() {
                       if (!d) return
                       const v = d.venta
                       setRemitos(prev => ({ ...prev, [v.id]: { id: v.id, numero: v.numero, estado: v.estado, total: v.total, estado_pago: v.estado_pago, facturado: !!v.facturado } }))
-                      const nuevos = regsRef.current.map(x => x.id === editCli.id ? { ...x, venta_id: v.id } : x)
-                      regsRef.current = nuevos
-                      setRegs(nuevos)
+                      setRegsYa(regsRef.current.map(x => x.id === editCli.id ? { ...x, venta_id: v.id } : x))
                       setEditCli({ ...editCli, venta_id: v.id })
                       setRemForm({ estado_pago: '', condicion: '' })
                       aviso(`Remito ${v.numero} generado (sin mover stock)`)
@@ -842,8 +821,8 @@ export default function RegalosPage() {
                     Generar remito
                   </button>
                 </div>
-                {!guardado && <div style={{ fontSize: 12, color: T.amber, marginTop: 8 }}>Guardá los cambios antes de generar el remito.</div>}
-                {guardado && editCli.estado === 'borrador' && <div style={{ fontSize: 12, color: T.amber, marginTop: 8 }}>Está en borrador (no tomó stock): pasalo a Confirmado y guardá antes de remitir.</div>}
+                {sucio && <div style={{ fontSize: 12, color: T.amber, marginTop: 8 }}>Guardá los cambios antes de generar el remito.</div>}
+                {!sucio && editCli.estado === 'borrador' && <div style={{ fontSize: 12, color: T.amber, marginTop: 8 }}>Está en borrador (no tomó stock): pasalo a Confirmado y guardá antes de remitir.</div>}
                 {!editCli.cliente_id && remForm.estado_pago === 'cuenta_corriente' && <div style={{ fontSize: 12, color: T.red, marginTop: 8 }}>Este cliente no está en la base de clientes: no se puede cargar a cuenta corriente.</div>}
               </div>
             )
@@ -851,15 +830,16 @@ export default function RegalosPage() {
 
           {/* Lo que este cliente tiene tomado del depósito */}
           {(() => {
-            const nec = necesidad(editCli, cats)
-            const filas = Array.from(new Set([...Array.from(nec.keys()), ...Object.keys(editCli.descontado || {})])).map(pid => {
+            const nec = necesidad(originalEdit || editCli)
+            const desc = (originalEdit || editCli).descontado || {}
+            const filas = Array.from(new Set([...Array.from(nec.keys()), ...Object.keys(desc)])).map(pid => {
               const p = prodPorId.get(pid)
-              return { pid, nombre: p?.nombre || 'Producto', nec: (nec.get(pid) || 0) * factor(p?.unidad_medida), desc: editCli.descontado?.[pid] || 0 }
+              return { pid, nombre: p?.nombre || 'Producto', nec: (nec.get(pid) || 0) * factor(p?.unidad_medida), desc: desc[pid] || 0 }
             })
             if (!filas.length) return null
             return (
-              <div style={{ marginTop: 14 }}>
-                <label style={LBL}>Armado (botellas)</label>
+              <div style={{ marginTop: 16 }}>
+                <label style={LBL}>Stock tomado (según lo guardado)</label>
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
                   <thead><tr><th style={{ ...th, background: 'none' }}>Producto</th><th style={{ ...th, background: 'none', textAlign: 'right' }}>Necesita</th><th style={{ ...th, background: 'none', textAlign: 'right' }}>Descontado</th></tr></thead>
                   <tbody>{filas.map(f => (
@@ -867,7 +847,6 @@ export default function RegalosPage() {
                       <td style={{ ...td, textAlign: 'right', color: f.desc < f.nec && editCli.estado !== 'borrador' ? T.red : T.text }}>{f.desc}</td></tr>
                   ))}</tbody>
                 </table>
-                <p style={{ fontSize: 11, color: T.dim, marginTop: 6 }}>Estos números se actualizan al guardar.</p>
               </div>
             )
           })()}
@@ -880,7 +859,7 @@ export default function RegalosPage() {
             <button onClick={() => setBorrarCli(null)} style={btn('default', W.wine)}>Cancelar</button>
             <button disabled={busy} style={btn('danger', W.wine)} onClick={async () => {
               const d = await post({ accion: 'borrar_cliente', id: borrarCli.id })
-              if (d) { setRegs(prev => prev.filter(x => x.id !== borrarCli.id)); setBorrarCli(null); setEditCli(null); refrescarStock(); aviso('Cliente quitado — stock devuelto al depósito') }
+              if (d) { setRegsYa(regsRef.current.filter(x => x.id !== borrarCli.id)); setBorrarCli(null); setEditCli(null); refrescarStock(); aviso('Cliente quitado — stock devuelto al depósito') }
             }}>Quitar y devolver stock</button>
           </>}>
           <p style={{ margin: 0, fontSize: 14, color: T.text }}>Se quita a <b>{borrarCli.cliente_nombre}</b> de los regalos {temporada} y vuelve al depósito todo lo que tenía descontado.</p>
