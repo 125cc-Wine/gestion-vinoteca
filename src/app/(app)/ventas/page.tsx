@@ -874,6 +874,13 @@ export default function VentasPage() {
     }
   }
 
+  // Desde Regalos ("Ver / imprimir") se llega con ?buscar=<número>: deja el
+  // listado filtrado en ese comprobante.
+  useEffect(() => {
+    const b = new URLSearchParams(window.location.search).get('buscar')
+    if (b) { setBusquedaVentas(b); window.history.replaceState(null, '', '/ventas') }
+  }, [])
+
   // Desde Pedidos ("Facturar en AFIP →") se llega con ?facturar=<id de la
   // venta>: apenas están cargadas las ventas y los clientes, se abre la
   // factura de ese comprobante (misma lógica de AFIP que acá).

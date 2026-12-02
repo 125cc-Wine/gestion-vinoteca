@@ -35,8 +35,10 @@ interface Categoria { id: string; empresa: string; temporada: number; codigo: st
 interface Linea { categoria_id: string; cantidad: number; items?: Item[] | null; precio?: number | null }
 interface RegCliente {
   id: string; empresa: string; temporada: number; cliente_id: string | null; cliente_nombre: string
-  lineas: Linea[]; descontado: Record<string, number>; armado?: Record<string, number>; estado: 'borrador' | 'confirmado' | 'entregado'; notas?: string | null
+  lineas: Linea[]; descontado: Record<string, number>; armado?: Record<string, number>; estado: 'borrador' | 'confirmado' | 'entregado'; notas?: string | null; venta_id?: string | null
 }
+interface Remito { id: string; numero: string; estado: string; total: number; estado_pago: string; facturado: boolean }
+const CONDICIONES = ['Contado', 'Transferencia', 'Cheque', 'Tarjeta Débito', 'Tarjeta Crédito', 'QR', 'Billetera Virtual MercadoPago']
 interface Cliente { id: string; nombre: string; apellido?: string; razon_social?: string }
 interface Producto { id: string; nombre: string; bodega?: string; stock?: number; unidad_medida?: string | null; precio_venta?: number }
 
@@ -261,6 +263,10 @@ export default function RegalosPage() {
   const [editCat, setEditCat] = useState<Partial<Categoria> | null>(null)
   const [editCli, setEditCli] = useState<RegCliente | null>(null)
   const [borrarCli, setBorrarCli] = useState<RegCliente | null>(null)
+  const [remitos, setRemitos] = useState<Record<string, Remito>>({})
+  const [remForm, setRemForm] = useState({ estado_pago: '', condicion: '' })
+  // Remito vigente de un cliente (uno anulado en Ventas no cuenta: se puede rehacer).
+  const remitoDe = (r: Pick<RegCliente, 'venta_id'>) => { const v = r.venta_id ? remitos[r.venta_id] : undefined; return v && v.estado !== 'cancelado' ? v : null }
 
   // Guardados en fila (uno a la vez) leyendo siempre la versión más nueva de
   // cada cliente: pasar rápido de un casillero a otro no pisa lo anterior.
@@ -299,7 +305,7 @@ export default function RegalosPage() {
     else reqs.push(fetch(`/api/productos?empresa=${e}`))
     const res = await Promise.all(reqs)
     const r = await res[0].json()
-    setCategorias(r.categorias || []); setRegs(r.clientes || []); setTemporadas(r.temporadas || [t])
+    setCategorias(r.categorias || []); setRegs(r.clientes || []); setTemporadas(r.temporadas || [t]); setRemitos(r.remitos || {})
     if (conCatalogos) {
       const cl = await res[1].json(); setClientes(Array.isArray(cl) ? cl : [])
       const pr = await res[2].json(); setProductos(Array.isArray(pr) ? pr : [])
@@ -525,6 +531,7 @@ export default function RegalosPage() {
                     <td style={td}>
                       <div style={{ fontWeight: 500 }}>{r.cliente_nombre}</div>
                       {falt > 0 && <div style={{ fontSize: 11, color: T.red, marginTop: 2 }}>Faltan {falt} u. de stock</div>}
+                      {remitoDe(r) && <div style={{ fontSize: 11, color: T.blue, marginTop: 2, fontWeight: 600 }}>Remito {remitoDe(r)!.numero}</div>}
                       {(() => { const pr = progresoArmado(r, tareasCliente(r, cats, prodPorId)); return pr.total > 0 && pr.hecho > 0 ? <div style={{ fontSize: 11, color: pr.pct === 100 ? T.green : T.muted, marginTop: 2 }}>{pr.pct === 100 ? 'Cajas armadas ✓' : `Armado ${pr.pct}%`}</div> : null })()}
                       {r.notas && <div style={{ fontSize: 11, color: T.dim, marginTop: 2 }}>{r.notas}</div>}
                     </td>
@@ -536,7 +543,7 @@ export default function RegalosPage() {
                     <td style={{ ...td, textAlign: 'right', fontVariantNumeric: 'tabular-nums' }}>{fmt(valorCliente(r))}</td>
                     <td style={td}><span style={{ display: 'inline-block', padding: '2px 8px', borderRadius: 4, fontSize: 11, fontWeight: 600, background: e.bg, border: `1px solid ${e.bd}`, color: e.color }}>{e.label}</span></td>
                     <td style={{ ...td, whiteSpace: 'nowrap', textAlign: 'right' }}>
-                      <button onClick={() => setEditCli(JSON.parse(JSON.stringify(r)))} style={btn('default', W.wine, { padding: '6px 12px' })}>Detalle</button>
+                      <button onClick={() => { setEditCli(JSON.parse(JSON.stringify(r))); setRemForm({ estado_pago: '', condicion: '' }) }} style={btn('default', W.wine, { padding: '6px 12px' })}>Detalle</button>
                     </td>
                   </tr>
                 )
@@ -772,6 +779,75 @@ export default function RegalosPage() {
               </div>
             )
           })}
+
+          {/* Remito en Ventas (no mueve stock: ya lo tomó Regalos) */}
+          {(() => {
+            const rem = remitoDe(editCli)
+            const original = regs.find(x => x.id === editCli.id)
+            const cambio = !!rem && JSON.stringify(original?.lineas) !== JSON.stringify(editCli.lineas)
+            const box: React.CSSProperties = { marginTop: 14, border: `1px solid ${rem ? T.blueBd : T.border}`, background: rem ? T.blueBg : '#FBF8F4', borderRadius: 10, padding: 12 }
+            if (rem) return (
+              <div style={box}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ flex: 1, minWidth: 180 }}>
+                    <div style={{ fontSize: 14, fontWeight: 600, color: T.blue }}>Remito {rem.numero} · {fmt(Number(rem.total))}</div>
+                    <div style={{ fontSize: 12, color: T.muted }}>{rem.estado_pago === 'cuenta_corriente' ? 'Cuenta corriente' : rem.estado_pago === 'pagado' ? 'Pagado' : 'Pago pendiente'}{rem.facturado ? ' · Facturado' : ''} · no movió stock</div>
+                  </div>
+                  <a href={`/ventas?buscar=${encodeURIComponent(rem.numero)}`} target="_blank" rel="noreferrer" style={{ ...btn('default', W.wine, { padding: '6px 12px', fontSize: 12 }), textDecoration: 'none' }}>Ver / imprimir</a>
+                  {!rem.facturado && <a href={`/ventas?facturar=${rem.id}`} target="_blank" rel="noreferrer" style={{ ...btn('default', W.wine, { padding: '6px 12px', fontSize: 12 }), textDecoration: 'none' }}>Facturar</a>}
+                </div>
+                {cambio && <div style={{ fontSize: 12, color: T.amber, marginTop: 8 }}>Cambiaste cantidades o cajas: el remito no se actualiza solo. Anulalo en Ventas y generá uno nuevo.</div>}
+              </div>
+            )
+            const total = editCli.lineas.reduce((acc, l) => acc + (Number(l.cantidad) || 0) * Number(l.precio ?? cats.get(l.categoria_id)?.precio ?? 0), 0)
+            const guardado = !!original && JSON.stringify(original.lineas) === JSON.stringify(editCli.lineas) && original.estado === editCli.estado
+            const listo = guardado && editCli.estado !== 'borrador' && !!remForm.estado_pago && (remForm.estado_pago === 'cuenta_corriente' || !!remForm.condicion)
+            return (
+              <div style={box}>
+                <div style={{ fontSize: 14, fontWeight: 600, color: T.text }}>Remito</div>
+                <div style={{ fontSize: 12, color: T.muted, margin: '2px 0 10px' }}>Se crea en Ventas con una línea por caja ({fmt(total)} en total) y su contenido detallado. <b>No vuelve a descontar stock.</b></div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+                  <div>
+                    <label style={LBL} htmlFor="rem-ep">Estado de pago</label>
+                    <select id="rem-ep" style={{ ...INP, width: 190 }} value={remForm.estado_pago} onChange={e => setRemForm({ ...remForm, estado_pago: e.target.value })}>
+                      <option value="" disabled>Elegí…</option>
+                      <option value="cuenta_corriente">Cuenta corriente</option>
+                      <option value="pendiente">Pendiente</option>
+                      <option value="pagado">Pagado</option>
+                    </select>
+                  </div>
+                  {remForm.estado_pago && remForm.estado_pago !== 'cuenta_corriente' && (
+                    <div>
+                      <label style={LBL} htmlFor="rem-cv">Condición</label>
+                      <select id="rem-cv" style={{ ...INP, width: 200 }} value={remForm.condicion} onChange={e => setRemForm({ ...remForm, condicion: e.target.value })}>
+                        <option value="" disabled>Elegí…</option>
+                        {CONDICIONES.map(c => <option key={c}>{c}</option>)}
+                      </select>
+                    </div>
+                  )}
+                  <button disabled={busy || !listo}
+                    onClick={async () => {
+                      const d = await post({ accion: 'generar_remito', id: editCli.id, estado_pago: remForm.estado_pago, condicion_venta: remForm.condicion })
+                      if (!d) return
+                      const v = d.venta
+                      setRemitos(prev => ({ ...prev, [v.id]: { id: v.id, numero: v.numero, estado: v.estado, total: v.total, estado_pago: v.estado_pago, facturado: !!v.facturado } }))
+                      const nuevos = regsRef.current.map(x => x.id === editCli.id ? { ...x, venta_id: v.id } : x)
+                      regsRef.current = nuevos
+                      setRegs(nuevos)
+                      setEditCli({ ...editCli, venta_id: v.id })
+                      setRemForm({ estado_pago: '', condicion: '' })
+                      aviso(`Remito ${v.numero} generado (sin mover stock)`)
+                    }}
+                    style={btn('accent', W.wine, { opacity: busy || !listo ? 0.5 : 1 })}>
+                    Generar remito
+                  </button>
+                </div>
+                {!guardado && <div style={{ fontSize: 12, color: T.amber, marginTop: 8 }}>Guardá los cambios antes de generar el remito.</div>}
+                {guardado && editCli.estado === 'borrador' && <div style={{ fontSize: 12, color: T.amber, marginTop: 8 }}>Está en borrador (no tomó stock): pasalo a Confirmado y guardá antes de remitir.</div>}
+                {!editCli.cliente_id && remForm.estado_pago === 'cuenta_corriente' && <div style={{ fontSize: 12, color: T.red, marginTop: 8 }}>Este cliente no está en la base de clientes: no se puede cargar a cuenta corriente.</div>}
+              </div>
+            )
+          })()}
 
           {/* Lo que este cliente tiene tomado del depósito */}
           {(() => {

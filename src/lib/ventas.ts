@@ -88,8 +88,11 @@ const PRESUPUESTO_DESCUENTA_DESDE = new Date('2026-08-08T21:21:12Z')
 // Qué le hizo al stock la venta al crearse: 1 lo descontó (remito, presupuesto
 // desde el 8/8), -1 lo devolvió (devolución), 0 no lo movió. Los remitos de la
 // web cuentan como 1: su stock se reservó al importar el pedido.
-export function efectoStockVenta(v: { tipo?: string | null; estado?: string | null; created_at?: string | null }): 1 | -1 | 0 {
+// Los remitos de Regalos empresariales (regalo_id) no mueven stock nunca: la
+// mercadería ya la descontó /regalos al confirmar al cliente (src/lib/regalos.ts).
+export function efectoStockVenta(v: { tipo?: string | null; estado?: string | null; created_at?: string | null; regalo_id?: string | null }): 1 | -1 | 0 {
   if (v.estado === 'cancelado') return 0
+  if (v.regalo_id) return 0
   if (v.tipo === 'remito') return 1
   if (v.tipo === 'devolucion') return -1
   if (v.tipo === 'presupuesto' && v.created_at && new Date(v.created_at) >= PRESUPUESTO_DESCUENTA_DESDE) return 1

@@ -43,7 +43,7 @@ async function putHandler(req: NextRequest) {
 
   const { data: anterior, error: errAnterior } = await supabase
     .from('ventas')
-    .select('estado_pago, total, cliente_id, empresa, numero, tipo, estado, created_at, items')
+    .select('estado_pago, total, cliente_id, empresa, numero, tipo, estado, created_at, items, regalo_id')
     .eq('id', id)
     .single()
   if (errAnterior || !anterior) return NextResponse.json({ error: errAnterior?.message || 'Venta no encontrada' }, { status: 404 })
@@ -125,7 +125,7 @@ async function deleteHandler(req: NextRequest) {
 
   const { data: venta, error: errVenta } = await supabase
     .from('ventas')
-    .select('estado, estado_pago, total, cliente_id, empresa, numero, tipo, items, created_at')
+    .select('estado, estado_pago, total, cliente_id, empresa, numero, tipo, items, created_at, regalo_id')
     .eq('id', id)
     .single()
   if (errVenta || !venta) return NextResponse.json({ error: errVenta?.message || 'Venta no encontrada' }, { status: 404 })
