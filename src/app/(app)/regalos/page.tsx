@@ -35,7 +35,7 @@ interface Categoria { id: string; empresa: string; temporada: number; codigo: st
 interface Linea { categoria_id: string; cantidad: number; items?: Item[] | null; precio?: number | null }
 interface RegCliente {
   id: string; empresa: string; temporada: number; cliente_id: string | null; cliente_nombre: string
-  lineas: Linea[]; descontado: Record<string, number>; estado: 'borrador' | 'confirmado' | 'entregado'; notas?: string | null
+  lineas: Linea[]; descontado: Record<string, number>; armado?: Record<string, number>; estado: 'borrador' | 'confirmado' | 'entregado'; notas?: string | null
 }
 interface Cliente { id: string; nombre: string; apellido?: string; razon_social?: string }
 interface Producto { id: string; nombre: string; bodega?: string; stock?: number; unidad_medida?: string | null; precio_venta?: number }
@@ -65,6 +65,73 @@ function necesidad(c: Pick<RegCliente, 'lineas'>, cats: Map<string, Categoria>) 
     for (const it of items) if (it.producto_id) m.set(it.producto_id, (m.get(it.producto_id) || 0) + cant * (Number(it.cantidad) || 0))
   }
   return m
+}
+
+// Checklist de armado: por cada categoría del cliente, cada producto con el
+// total a poner (cajas × cantidad por caja). La clave "<cat>:<prod>" es la
+// que guarda regalos_clientes.armado.
+interface Tarea { key: string; pid: string; nombre: string; porCaja: number; total: number }
+interface GrupoArmado { cat: Categoria | undefined; catId: string; cajas: number; propia: boolean; tareas: Tarea[] }
+function tareasCliente(r: RegCliente, cats: Map<string, Categoria>, prods: Map<string, Producto>): GrupoArmado[] {
+  const grupos: GrupoArmado[] = []
+  for (const l of r.lineas || []) {
+    const cajas = Number(l.cantidad) || 0
+    if (cajas <= 0) continue
+    const cat = cats.get(l.categoria_id)
+    const propia = !!(l.items && l.items.length)
+    const items = propia ? (l.items as Item[]) : cat?.items || []
+    grupos.push({
+      cat, catId: l.categoria_id, cajas, propia,
+      tareas: items.filter(it => it.producto_id && it.cantidad > 0).map(it => ({
+        key: `${l.categoria_id}:${it.producto_id}`, pid: it.producto_id,
+        nombre: prods.get(it.producto_id)?.nombre || it.nombre || 'Producto', porCaja: it.cantidad, total: cajas * it.cantidad,
+      })),
+    })
+  }
+  return grupos.sort((a, b) => (a.cat?.codigo || '').localeCompare(b.cat?.codigo || ''))
+}
+function progresoArmado(r: RegCliente, grupos: GrupoArmado[]) {
+  let hecho = 0, total = 0
+  for (const g of grupos) for (const t of g.tareas) { total += t.total; hecho += Math.min(t.total, r.armado?.[t.key] || 0) }
+  return { hecho, total, pct: total ? Math.floor((hecho / total) * 100) : 0 }
+}
+
+function BarraProgreso({ pct, color }: { pct: number; color: string }) {
+  return (
+    <div role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} style={{ height: 6, background: T.border, borderRadius: 3, overflow: 'hidden' }}>
+      <div style={{ width: `${pct}%`, height: '100%', background: pct === 100 ? T.green : color, transition: 'width 0.25s ease-out' }} />
+    </div>
+  )
+}
+
+// Un renglón del checklist: tilde grande (completo/vacío) + contador − / +.
+function FilaArmado({ t, puestas, onSet, wine }: { t: Tarea; puestas: number; onSet: (n: number) => void; wine: string }) {
+  const lista = puestas >= t.total
+  const [v, setV] = useState(String(puestas))
+  useEffect(() => { setV(String(puestas)) }, [puestas])
+  const paso: React.CSSProperties = { width: 40, height: 40, borderRadius: 8, border: `1px solid ${T.border}`, background: T.surface, color: T.text, fontSize: 18, cursor: 'pointer', fontFamily: 'inherit', flexShrink: 0 }
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderBottom: `1px solid ${T.border}` }}>
+      <button type="button" aria-label={lista ? `Desmarcar ${t.nombre}` : `Marcar ${t.nombre} como puesto`} aria-pressed={lista} onClick={() => onSet(lista ? 0 : t.total)}
+        style={{ width: 44, height: 44, borderRadius: 10, flexShrink: 0, cursor: 'pointer', border: `2px solid ${lista ? T.green : T.border2}`, background: lista ? T.green : T.surface, color: '#fff', fontSize: 22, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'background 0.15s, border-color 0.15s' }}>
+        {lista ? '✓' : ''}
+      </button>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 14, fontWeight: 500, color: lista ? T.muted : T.text, textDecoration: lista ? 'line-through' : 'none', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.nombre}</div>
+        <div style={{ fontSize: 12, color: T.dim }}>{t.porCaja} por caja · total {t.total}</div>
+      </div>
+      <button type="button" aria-label="Una menos" onClick={() => onSet(Math.max(0, puestas - 1))} disabled={puestas <= 0} style={{ ...paso, opacity: puestas <= 0 ? 0.4 : 1 }}>−</button>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+        <input type="number" min={0} inputMode="numeric" aria-label={`Puestas de ${t.nombre}`} value={v}
+          onChange={e => setV(e.target.value)} onFocus={e => e.target.select()}
+          onBlur={() => { const n = Math.max(0, parseInt(v) || 0); if (n !== puestas) onSet(n); else setV(String(puestas)) }}
+          onKeyDown={e => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+          style={{ ...INP, width: 56, textAlign: 'center', padding: '8px 2px', fontWeight: 700, fontSize: 15, color: lista ? T.green : T.text }} />
+        <span style={{ fontSize: 13, color: T.muted, minWidth: 34 }}>/ {t.total}</span>
+      </div>
+      <button type="button" aria-label="Una más" onClick={() => onSet(puestas + 1)} disabled={puestas >= t.total} style={{ ...paso, color: wine, opacity: puestas >= t.total ? 0.4 : 1 }}>+</button>
+    </div>
+  )
 }
 
 // ─── Buscador con lista flotante (clientes y productos) ───────────────────────
@@ -180,7 +247,9 @@ export default function RegalosPage() {
   const [empresa, setEmpresa] = useState('aroma')
   const [temporada, setTemporada] = useState(new Date().getFullYear())
   const [temporadas, setTemporadas] = useState<number[]>([new Date().getFullYear()])
-  const [tab, setTab] = useState<'clientes' | 'categorias' | 'resumen'>('clientes')
+  const [tab, setTab] = useState<'clientes' | 'armado' | 'categorias' | 'resumen'>('clientes')
+  const [abierto, setAbierto] = useState<string | null>(null)
+  const [filtroArmado, setFiltroArmado] = useState<'pendientes' | 'todos'>('pendientes')
   const [categorias, setCategorias] = useState<Categoria[]>([])
   const [regs, setRegs] = useState<RegCliente[]>([])
   const [clientes, setClientes] = useState<Cliente[]>([])
@@ -205,6 +274,19 @@ export default function RegalosPage() {
   }
 
   const W = BRAND[empresa] || BRAND.aroma
+
+  // Marca de armado: se ve al instante y se guarda en fila con el mapa más nuevo.
+  function setArmado(id: string, cambios: Record<string, number>) {
+    const nuevos = regsRef.current.map(x => x.id === id ? { ...x, armado: { ...(x.armado || {}), ...cambios } } : x)
+    regsRef.current = nuevos
+    setRegs(nuevos)
+    encolar(async () => {
+      const r = regsRef.current.find(x => x.id === id)
+      if (!r) return
+      const res = await fetch('/api/regalos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accion: 'guardar_armado', id, armado: r.armado || {} }) }).catch(() => null)
+      if (!res || !res.ok) aviso('No se pudo guardar la marca de armado — revisá la conexión', true)
+    })
+  }
   const cats = useMemo(() => new Map(categorias.map(c => [c.id, c])), [categorias])
   const prodPorId = useMemo(() => new Map(productos.map(p => [p.id, p])), [productos])
 
@@ -247,7 +329,13 @@ export default function RegalosPage() {
   async function guardarCliente(c: RegCliente | Omit<RegCliente, 'id' | 'descontado'> & { id?: string }) {
     const d = await post({ accion: 'guardar_cliente', cliente: c })
     if (!d) return null
-    setRegs(prev => { const sin = prev.filter(x => x.id !== d.id); return [...sin, d].sort((a, b) => a.cliente_nombre.localeCompare(b.cliente_nombre)) })
+    // Las marcas de armado se manejan aparte (setArmado): mantener las locales,
+    // que pueden ser más nuevas que las que vuelven en esta respuesta.
+    const local = regsRef.current.find(x => x.id === d.id)
+    if (local) d.armado = local.armado ?? d.armado
+    const nuevos = [...regsRef.current.filter(x => x.id !== d.id), d].sort((a, b) => a.cliente_nombre.localeCompare(b.cliente_nombre))
+    regsRef.current = nuevos
+    setRegs(nuevos)
     refrescarStock()
     return d as RegCliente
   }
@@ -347,6 +435,7 @@ export default function RegalosPage() {
 
   const TABS: { k: typeof tab; label: string }[] = [
     { k: 'clientes', label: `Clientes (${regs.length})` },
+    { k: 'armado', label: 'Armado de cajas' },
     { k: 'categorias', label: `Categorías (${categorias.length})` },
     { k: 'resumen', label: 'Stock necesario' },
   ]
@@ -436,6 +525,7 @@ export default function RegalosPage() {
                     <td style={td}>
                       <div style={{ fontWeight: 500 }}>{r.cliente_nombre}</div>
                       {falt > 0 && <div style={{ fontSize: 11, color: T.red, marginTop: 2 }}>Faltan {falt} u. de stock</div>}
+                      {(() => { const pr = progresoArmado(r, tareasCliente(r, cats, prodPorId)); return pr.total > 0 && pr.hecho > 0 ? <div style={{ fontSize: 11, color: pr.pct === 100 ? T.green : T.muted, marginTop: 2 }}>{pr.pct === 100 ? 'Cajas armadas ✓' : `Armado ${pr.pct}%`}</div> : null })()}
                       {r.notas && <div style={{ fontSize: 11, color: T.dim, marginTop: 2 }}>{r.notas}</div>}
                     </td>
                     {categorias.map(c => {
@@ -497,6 +587,88 @@ export default function RegalosPage() {
           })}
         </div>
       </>}
+
+      {/* ── ARMADO DE CAJAS (checklist) ── */}
+      {tab === 'armado' && (() => {
+        const lista = regs
+          .map(r => { const g = tareasCliente(r, cats, prodPorId); return { r, g, pr: progresoArmado(r, g) } })
+          .filter(x => x.pr.total > 0)
+          .filter(x => filtroArmado === 'todos' || x.pr.pct < 100 || x.r.id === abierto)
+          .filter(x => x.r.cliente_nombre.toLowerCase().includes(busca.toLowerCase().trim()))
+        const todos = regs.map(r => progresoArmado(r, tareasCliente(r, cats, prodPorId))).filter(p => p.total > 0)
+        const listos = todos.filter(p => p.pct === 100).length
+        return <>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginBottom: 12, alignItems: 'center' }}>
+            <input style={{ ...INP, flex: '1 1 200px', maxWidth: 300 }} placeholder="Buscar cliente…" aria-label="Buscar cliente" value={busca} onChange={e => setBusca(e.target.value)} />
+            <div role="group" aria-label="Filtro" style={{ display: 'flex', border: `1px solid ${T.border}`, borderRadius: 8, overflow: 'hidden' }}>
+              {(['pendientes', 'todos'] as const).map(f => (
+                <button key={f} onClick={() => setFiltroArmado(f)} aria-pressed={filtroArmado === f}
+                  style={{ border: 'none', padding: '8px 14px', fontSize: 13, cursor: 'pointer', fontFamily: 'inherit', minHeight: 38, background: filtroArmado === f ? W.wine : T.surface, color: filtroArmado === f ? '#fff' : T.muted }}>
+                  {f === 'pendientes' ? 'Pendientes' : 'Todos'}
+                </button>
+              ))}
+            </div>
+            <div style={{ fontSize: 13, color: T.muted }}><b style={{ color: T.text }}>{listos}</b> de {todos.length} clientes con las cajas armadas</div>
+          </div>
+          {lista.length === 0 && <div style={{ background: T.surface, border: `1px dashed ${T.border2}`, borderRadius: 10, padding: 28, textAlign: 'center', color: T.muted, fontSize: 14 }}>{todos.length === 0 ? 'Todavía no hay regalos asignados para armar.' : filtroArmado === 'pendientes' ? 'Todas las cajas están armadas.' : 'Ningún cliente coincide.'}</div>}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {lista.map(({ r, g, pr }) => {
+              const open = abierto === r.id
+              return (
+                <div key={r.id} style={{ background: T.surface, border: `1px solid ${pr.pct === 100 ? T.greenBd : open ? W.wineBd : T.border}`, borderRadius: 10 }}>
+                  <button onClick={() => setAbierto(open ? null : r.id)} aria-expanded={open}
+                    style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', padding: '14px 16px', cursor: 'pointer', fontFamily: 'inherit', display: 'flex', alignItems: 'center', gap: 14 }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 15, fontWeight: 600, color: T.text }}>{r.cliente_nombre}</span>
+                        <span style={{ fontSize: 12, color: T.muted }}>{g.map(x => `${x.cajas}× Cat ${x.cat?.codigo || '?'}`).join(' · ')}</span>
+                        {r.estado === 'borrador' && <span style={{ fontSize: 11, fontWeight: 600, color: T.amber }}>· borrador</span>}
+                        {r.estado === 'entregado' && <span style={{ fontSize: 11, fontWeight: 600, color: T.green }}>· entregado</span>}
+                      </div>
+                      <div style={{ marginTop: 8, maxWidth: 420 }}><BarraProgreso pct={pr.pct} color={W.wine} /></div>
+                    </div>
+                    <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                      <div style={{ fontSize: 18, fontWeight: 700, color: pr.pct === 100 ? T.green : T.text, fontVariantNumeric: 'tabular-nums' }}>{pr.pct}%</div>
+                      <div style={{ fontSize: 11, color: T.dim, fontVariantNumeric: 'tabular-nums' }}>{pr.hecho}/{pr.total} botellas</div>
+                    </div>
+                    <span aria-hidden style={{ color: T.dim, fontSize: 14, transform: open ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s' }}>▾</span>
+                  </button>
+                  {open && (
+                    <div style={{ padding: '0 16px 14px', borderTop: `1px solid ${T.border}` }}>
+                      {g.map(grp => {
+                        const prg = progresoArmado(r, [grp])
+                        return (
+                          <div key={grp.catId} style={{ marginTop: 14 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 4 }}>
+                              <span style={{ width: 30, height: 30, borderRadius: 7, background: W.wineBg, border: `1px solid ${W.wineBd}`, color: W.wine, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{grp.cat?.codigo || '?'}</span>
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ fontSize: 14, fontWeight: 600 }}>{grp.cajas} {grp.cajas === 1 ? 'caja' : 'cajas'}{grp.cat?.nombre ? ` · ${grp.cat.nombre}` : ''}</div>
+                                <div style={{ fontSize: 12, color: grp.propia ? T.gold : T.muted }}>{grp.propia ? 'Composición propia de este cliente' : 'Composición estándar'} · {prg.hecho}/{prg.total}</div>
+                              </div>
+                              {prg.pct < 100
+                                ? <button onClick={() => setArmado(r.id, Object.fromEntries(grp.tareas.map(t => [t.key, t.total])))} style={btn('green', W.wine, { padding: '6px 12px', fontSize: 12 })}>Todo puesto</button>
+                                : <button onClick={() => setArmado(r.id, Object.fromEntries(grp.tareas.map(t => [t.key, 0])))} style={btn('ghost', W.wine, { padding: '6px 12px', fontSize: 12 })}>Desmarcar</button>}
+                            </div>
+                            {grp.tareas.length === 0 && <div style={{ fontSize: 13, color: T.red, padding: '6px 0' }}>Esta categoría no tiene productos cargados.</div>}
+                            {grp.tareas.map(t => <FilaArmado key={t.key} t={t} puestas={r.armado?.[t.key] || 0} wine={W.wine} onSet={n => setArmado(r.id, { [t.key]: n })} />)}
+                          </div>
+                        )
+                      })}
+                      {pr.pct === 100 && r.estado !== 'entregado' && (
+                        <div style={{ marginTop: 14, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', background: T.greenBg, border: `1px solid ${T.greenBd}`, borderRadius: 8, padding: '10px 12px' }}>
+                          <span style={{ fontSize: 13, color: T.green, fontWeight: 600, flex: 1 }}>Cajas completas ✓</span>
+                          <button disabled={busy} onClick={async () => { const ok = await guardarCliente({ ...r, estado: 'entregado' }); if (ok) aviso(`${r.cliente_nombre}: marcado como entregado`) }} style={btn('green', W.wine)}>Marcar entregado</button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          <p style={{ fontSize: 12, color: T.dim, marginTop: 10 }}>Las marcas se guardan solas. Tocá el cuadrado para dar por puesto un producto completo, o usá − / + para ir contando de a una.</p>
+        </>
+      })()}
 
       {/* ── RESUMEN DE STOCK ── */}
       {tab === 'resumen' && (

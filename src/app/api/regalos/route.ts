@@ -104,6 +104,19 @@ async function postHandler(req: NextRequest) {
     return NextResponse.json({ ...data, descontado })
   }
 
+  // Checklist de armado: { id, armado: { "<categoria_id>:<producto_id>": unidades puestas } }.
+  // Solo marca avance, no toca stock (el stock ya se descontó al confirmar).
+  if (accion === 'guardar_armado') {
+    const armado: Record<string, number> = {}
+    for (const [k, v] of Object.entries(body.armado || {})) {
+      const n = Math.max(0, Math.floor(Number(v) || 0))
+      if (n > 0 && /^[\w-]+:[\w-]+$/.test(k)) armado[k] = n
+    }
+    const { data, error } = await supabase.from('regalos_clientes').update({ armado, updated_at: new Date().toISOString() }).eq('id', body.id).select().single()
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+    return NextResponse.json(data)
+  }
+
   if (accion === 'borrar_cliente') {
     const { data: cli } = await supabase.from('regalos_clientes').select('*').eq('id', body.id).single()
     if (!cli) return NextResponse.json({ error: 'No encontrado' }, { status: 404 })
