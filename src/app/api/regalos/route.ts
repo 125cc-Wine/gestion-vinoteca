@@ -26,6 +26,20 @@ export async function GET(req: NextRequest) {
     supabase.from('regalos_clientes').select('temporada').eq('empresa', empresa),
   ])
   if (clis.error) return NextResponse.json({ error: clis.error.message }, { status: 500 })
+  // Filas del formato anterior ({categoria_id, cantidad} contra regalos_categorias):
+  // se muestran con el código de esa categoría para poder seguir editándolas.
+  const viejas = (clis.data || []).flatMap(c => (c.lineas || []) as { categoria_id?: string; codigo?: string }[]).filter(l => l.categoria_id && !l.codigo)
+  if (viejas.length) {
+    const { data: cats } = await supabase.from('regalos_categorias').select('id, codigo, nombre, precio, items').in('id', Array.from(new Set(viejas.map(l => l.categoria_id!))))
+    const porId = new Map((cats || []).map(k => [k.id as string, k]))
+    for (const c of clis.data || []) {
+      c.lineas = (c.lineas || []).map((l: { categoria_id?: string; codigo?: string; cantidad?: number; precio?: number | null; items?: RegaloItem[] }) => {
+        if (l.codigo || !l.categoria_id) return l
+        const k = porId.get(l.categoria_id)
+        return { codigo: k?.codigo || '?', nombre: k?.nombre || null, cantidad: Number(l.cantidad) || 0, precio: l.precio ?? (Number(k?.precio) || null), items: l.items?.length ? l.items : (k?.items || []) }
+      })
+    }
+  }
   // Remitos generados (para mostrar número/estado y saber si se anuló).
   const ventaIds = (clis.data || []).map(c => c.venta_id).filter(Boolean)
   const remitos: Record<string, { id: string; numero: string; estado: string; total: number; estado_pago: string; facturado: boolean }> = {}
