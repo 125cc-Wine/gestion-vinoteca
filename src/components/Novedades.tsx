@@ -14,6 +14,7 @@ import { NOVEDADES, EVENTO_ABRIR, EVENTO_CAMBIO, leerVistas, pendientes, marcarV
 
 const TXT = '#1A1210', MUTED = '#6B5D55', DIM = '#A89888', BORDE = '#DDD0C0', CREMA = '#F5F1EC'
 const CLAVE_DESPUES = 'gv_novedades_despues'
+const TITULO = '¿En qué anduvo el galgo?'
 
 const fechaCorta = (f: string) => new Date(f + 'T12:00:00').toLocaleDateString('es-AR', { day: 'numeric', month: 'short' }).replace('.', '')
 
@@ -87,11 +88,11 @@ export default function Novedades({ color }: { color: string }) {
           background: '#fff', borderRadius: 14, border: `1px solid ${BORDE}`, borderTop: `4px solid ${color}`,
           boxShadow: '0 14px 40px rgba(26,18,16,.20)', padding: '14px 16px', animation: 'nov-entra .3s ease-out',
         }}>
-          <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '.08em', textTransform: 'uppercase', color }}>
-            {sinLeer.length === 1 ? 'Hay una novedad en el sistema' : `Hay ${sinLeer.length} novedades en el sistema`}
+          <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '.08em', textTransform: 'uppercase', color }}>Novedades</div>
+          <div style={{ fontSize: 17, fontWeight: 800, color: TXT, marginTop: 2, lineHeight: 1.3 }}>{TITULO}</div>
+          <div style={{ fontSize: 12.5, color: MUTED, marginTop: 2 }}>
+            {sinLeer.length === 1 ? 'Hay una mejora nueva en el sistema' : `Hay ${sinLeer.length} mejoras nuevas en el sistema`}
           </div>
-          <div style={{ fontSize: 14.5, fontWeight: 700, color: TXT, marginTop: 4, lineHeight: 1.35 }}>{sinLeer[0].titulo}</div>
-          {sinLeer.length > 1 && <div style={{ fontSize: 12.5, color: MUTED, marginTop: 2 }}>y {sinLeer.length - 1} {sinLeer.length - 1 === 1 ? 'mejora más' : 'mejoras más'}</div>}
           <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
             <button className="nov-btn" onClick={() => setAbierto(true)} style={{ flex: 1, minHeight: 44, background: color, color: '#fff', border: 'none', borderRadius: 10, fontSize: 14, fontWeight: 700, cursor: 'pointer' }}>
               Ver qué cambió
@@ -112,7 +113,7 @@ export default function Novedades({ color }: { color: string }) {
             boxShadow: '0 24px 70px rgba(26,18,16,.35)', overflow: 'hidden',
           }}>
             <div style={{ padding: '16px 18px 12px', borderBottom: `1px solid ${BORDE}`, display: 'flex', alignItems: 'center', gap: 10 }}>
-              <h2 id="nov-titulo" style={{ fontSize: 18, fontWeight: 800, color: TXT, margin: 0 }}>Novedades del sistema</h2>
+              <h2 id="nov-titulo" style={{ fontSize: 18, fontWeight: 800, color: TXT, margin: 0 }}>{TITULO}</h2>
               <button className="nov-btn" onClick={() => setAyuda(a => !a)} aria-expanded={ayuda} aria-label="¿Qué es esto?"
                 style={{ width: 32, height: 32, borderRadius: '50%', border: `1px solid ${BORDE}`, background: ayuda ? CREMA : '#fff', color, fontWeight: 800, cursor: 'pointer', fontSize: 14 }}>?</button>
               <button ref={botonCerrar} className="nov-btn" onClick={() => setAbierto(false)} aria-label="Cerrar"
