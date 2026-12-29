@@ -620,6 +620,23 @@ export default function AgingPage() {
                                 </svg>
                               </a>
                             )}
+                            {/* Resumen de cuenta para el cliente */}
+                            {row.cliente_id && (
+                              <button
+                                className="btn-ver"
+                                onClick={() => window.open(`/api/print/resumen-cuenta?cliente_id=${row.cliente_id}&empresa=${empresa}`, '_blank')}
+                                title="Imprimir o mandar el resumen de cuenta al cliente"
+                                style={{
+                                  display: 'flex', alignItems: 'center', gap: 4,
+                                  background: 'transparent', border: `1px solid ${T.border2}`,
+                                  borderRadius: 8, padding: '5px 10px', fontSize: 12,
+                                  color: T.text, cursor: 'pointer', fontFamily: 'inherit',
+                                  fontWeight: 600, transition: 'background 0.12s',
+                                }}
+                              >
+                                Resumen
+                              </button>
+                            )}
                             {/* Ver detalle */}
                             <button
                               className="btn-ver"

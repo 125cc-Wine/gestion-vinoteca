@@ -971,6 +971,14 @@ export default function ClientesPage() {
                   {histCliente.saldo > 0 && (
                     <Badge color={T.amber} bg={T.amberBg} border={T.amberBd}>Deuda pendiente</Badge>
                   )}
+                  {histCliente.id && (
+                    <button
+                      onClick={() => window.open(`/api/print/resumen-cuenta?cliente_id=${histCliente.id}&empresa=${empresa}`, '_blank')}
+                      title="Resumen de cuenta para darle al cliente: comprobantes sin pagar, total y últimos pagos"
+                      style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 6, padding: '5px 11px', fontSize: 12, color: T.text, cursor: 'pointer', fontFamily: 'inherit', fontWeight: 600 }}>
+                      Imprimir resumen
+                    </button>
+                  )}
                 </div>
               </div>
               <button style={{ background: 'none', border: 'none', cursor: 'pointer', color: T.dim, fontSize: 20, lineHeight: 1 }} onClick={() => setHistModal(false)}>×</button>

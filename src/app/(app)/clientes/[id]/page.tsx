@@ -831,6 +831,12 @@ export default function ClienteFichaPage() {
                 <span style={{ fontSize: 12, color: T.muted }}>
                   Saldo actual: <strong style={{ color: cliente.saldo >= 0 ? T.green : T.red }}>{fmtMonto(cliente.saldo)}</strong>
                 </span>
+                <button
+                  onClick={() => window.open(`/api/print/resumen-cuenta?cliente_id=${id}&empresa=${empresa}`, '_blank')}
+                  title="Resumen de cuenta para darle al cliente: comprobantes sin pagar, total y últimos pagos"
+                  style={{ background: T.surface, color: T.text, border: `1px solid ${T.border2}`, borderRadius: 7, padding: '6px 14px', fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' }}>
+                  Imprimir resumen
+                </button>
                 <button onClick={abrirCargo} style={{ background: T.surface, color: T.wine, border: `1px solid ${T.wineBd}`, borderRadius: 7, padding: '6px 14px', fontSize: 12, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' }}>
                   Cargar deuda
                 </button>
