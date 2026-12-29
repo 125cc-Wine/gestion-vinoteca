@@ -9,6 +9,7 @@ import PedidosWebAviso from '@/components/PedidosWebAviso'
 import CobrosVendedorAviso from '@/components/CobrosVendedorAviso'
 import PedidosPortalAviso, { BadgePedidos, useContadorPedidos } from '@/components/PedidosPortalAviso'
 import CotizadorEnvio from '@/components/CotizadorEnvio'
+import Novedades, { useNovedadesSinLeer, abrirNovedades } from '@/components/Novedades'
 
 // ── Design tokens ──────────────────────────────────────────────────────────
 // El color primario (sidebar, CTA, acentos de nav) depende de la empresa:
@@ -147,6 +148,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   // Antes de cualquier return: los hooks tienen que llamarse siempre en el mismo orden.
   const nPedidos = useContadorPedidos()   // número rojo sobre "Pedidos"
+  const nNovedades = useNovedadesSinLeer() // punto sobre "Novedades" / "Más"
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQ, setSearchQ] = useState('')
   const [searchResults, setSearchResults] = useState<SearchResult[]>([])
@@ -350,6 +352,22 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             />
           </div>
           <button className="cambiar"
+            onClick={() => { setSidebarOpen(false); abrirNovedades() }}
+            style={{
+              width: '100%', display: 'flex', alignItems: 'center', gap: 8,
+              background: 'transparent', border: 'none',
+              borderRadius: 7, padding: '7px 10px', cursor: 'pointer',
+              color: nNovedades ? S.text : S.muted, fontSize: 12, fontWeight: nNovedades ? 700 : 400, transition: 'background 0.12s', textAlign: 'left',
+            }}>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 3l1.9 4.6L18.5 9l-4.6 1.9L12 15.5l-1.9-4.6L5.5 9l4.6-1.4z"/><path d="M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>
+            </svg>
+            Novedades
+            {nNovedades > 0 && (
+              <span style={{ marginLeft: 'auto', minWidth: 18, height: 18, borderRadius: 9, background: S.gold, color: '#3A2A10', fontSize: 11, fontWeight: 800, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: '0 5px' }}>{nNovedades}</span>
+            )}
+          </button>
+          <button className="cambiar"
             onClick={() => { localStorage.removeItem('empresa'); router.push('/') }}
             style={{
               width: '100%', display: 'flex', alignItems: 'center', gap: 8,
@@ -473,6 +491,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           {children}
         </main>
         <WebSyncAvisos />
+        <Novedades color={T.wine} />
       </div>
 
       {/* ── BOTTOM NAV (mobile) ───────────────────────────────────────────── */}
@@ -504,9 +523,12 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           cursor: 'pointer', color: sidebarOpen ? T.wine : T.dim,
           borderTop: `2px solid ${sidebarOpen ? T.wine : 'transparent'}`,
         }}>
-          <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round">
-            <path d="M3 6h18M3 12h18M3 18h18" />
-          </svg>
+          <span style={{ position: 'relative', display: 'inline-flex' }}>
+            <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round">
+              <path d="M3 6h18M3 12h18M3 18h18" />
+            </svg>
+            {nNovedades > 0 && <span aria-label="Hay novedades" style={{ position: 'absolute', top: -2, right: -4, width: 9, height: 9, borderRadius: '50%', background: T.wine, border: '2px solid #fff' }} />}
+          </span>
           <span style={{ fontSize: 10, marginTop: 3 }}>Más</span>
         </button>
       </nav>

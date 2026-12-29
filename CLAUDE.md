@@ -83,3 +83,9 @@ Key routing rules:
 - **El navegador no tiene ninguna clave de la base.** `@/lib/supabase` es solo para el servidor (`server-only`) y usa `SUPABASE_SECRET_KEY`. Las pantallas cliente usan `@/lib/supabaseBrowser`, que pasa por `/api/db` (con sesión y lista cerrada de métodos y RPCs). Si se agrega un RPC nuevo del lado cliente, sumarlo a `RPCS` en `/api/db`.
 - **RLS activado en todas las tablas, sin políticas:** la clave anon (que estuvo pública) no lee ni escribe nada. Solo funciona la clave secreta, que vive en el servidor (gestión y portal).
 - **Scripts de `scripts/`:** leen `SUPABASE_SECRET_KEY` del entorno; nunca escribir claves en el código, porque el repo es público.
+
+## Novedades (cartel "qué cambió", 29/12/2026)
+
+- Toda mejora que cambie algo que la gente ve o usa se anota en `src/lib/novedades.ts` (la más nueva arriba, `id` único y fijo, texto en criollo con **qué cambió** y **por qué**, y `ruta` a la pantalla). Va en el mismo commit que la mejora.
+- `@/components/Novedades` la muestra sola en un recuadro chico la primera vez que alguien entra después de la actualización (se guarda como leída por dispositivo en `localStorage`), y queda siempre a mano en el menú → «Novedades».
+- No anotar arreglos internos, respaldos ni cambios de datos (precios, stock): solo lo que se nota al usar el sistema.
